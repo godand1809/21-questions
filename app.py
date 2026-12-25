@@ -3,7 +3,6 @@ import json
 import os
 import re
 import secrets
-import sqlite3
 import string
 import threading
 import time
@@ -253,85 +252,131 @@ ALL_CURATED = [
 ]
 
 
-# ---- Storage (SQLite, one JSON document per room) ----
-# SQLite is the single source of truth, so rooms survive restarts and several
-# gunicorn workers can share them. Player tokens are stored only as SHA-256 hashes.
-_db_lock = threading.Lock()
-_db = {"conn": None, "pid": None, "last_prune": 0.0}
+# ---- Storage ----
+# Rooms are plain dicts. A "store" loads and saves them and offers three methods:
+#   read(code)    -> room dict or None
+#   edit(code)    -> context manager yielding a room (or None); changes are saved on exit
+#   create(build) -> picks a free code, saves build(code), returns the room
+# SqliteStore below is the default. cloudflare/src/worker.py supplies one for Cloudflare.
+def is_expired(room, now):
+    return now - room["updated_at"] > ROOM_TTL_SECONDS
 
 
-def _connect_locked():
-    """Return this process's connection, opening it on first use (safe after a fork)."""
-    if _db["conn"] is not None and _db["pid"] == os.getpid():
-        return _db["conn"]
-    if DB_PATH != ":memory:":
-        # Create the file ourselves so only this OS user can read the answers.
-        os.close(os.open(DB_PATH, os.O_CREAT | os.O_RDWR, 0o600))
-    conn = sqlite3.connect(
-        DB_PATH, timeout=10, isolation_level=None, check_same_thread=False
-    )
-    conn.execute("PRAGMA secure_delete = ON")  # Overwrite erased answers with zeros
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS rooms ("
-        "code TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at REAL NOT NULL)"
-    )
-    conn.execute("CREATE INDEX IF NOT EXISTS rooms_updated ON rooms (updated_at)")
-    _db.update(conn=conn, pid=os.getpid(), last_prune=0.0)
-    return conn
+def random_code():
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
 
 
-@contextmanager
-def _write_tx():
-    """Exclusive write transaction: commits on success, rolls back on any error."""
-    with _db_lock:
-        conn = _connect_locked()
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            now = time.time()
-            if now - _db["last_prune"] > PRUNE_INTERVAL_SECONDS:
-                _delete_expired(conn, now)
-                _db["last_prune"] = now
-            yield conn
-            conn.execute("COMMIT")
-        except BaseException:
-            if conn.in_transaction:
-                conn.execute("ROLLBACK")
-            raise
+class SqliteStore:
+    """One JSON document per room in SQLite.
 
+    SQLite is the single source of truth, so rooms survive restarts and several
+    gunicorn workers can share them.
+    """
 
-def _load_room(conn, code):
-    row = conn.execute(
-        "SELECT data FROM rooms WHERE code = ? AND updated_at >= ?",
-        (code, time.time() - ROOM_TTL_SECONDS),
-    ).fetchone()
-    return row[0] if row else None
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+        self.conn = None
+        self.pid = None
+        self.last_prune = 0.0
 
+    def _connect(self):
+        """Return this process's connection, opening it on first use (safe after a fork)."""
+        import sqlite3  # Imported here because Cloudflare's Python does not need it
 
-@contextmanager
-def _room_tx(code):
-    """Yield a room (or None) for editing; changes are saved when the block ends."""
-    with _write_tx() as conn:
-        before = _load_room(conn, code)
-        room = json.loads(before) if before else None
-        yield room
-        if room is not None:
-            after = json.dumps(room)
-            if after != before:
+        if self.conn is not None and self.pid == os.getpid():
+            return self.conn
+        if self.path != ":memory:":
+            # Create the file ourselves so only this OS user can read the answers.
+            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
+        conn = sqlite3.connect(
+            self.path, timeout=10, isolation_level=None, check_same_thread=False
+        )
+        conn.execute("PRAGMA secure_delete = ON")  # Overwrite erased answers with zeros
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS rooms ("
+            "code TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at REAL NOT NULL)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS rooms_updated ON rooms (updated_at)")
+        self.conn, self.pid, self.last_prune = conn, os.getpid(), 0.0
+        return conn
+
+    @contextmanager
+    def _write_tx(self):
+        """Exclusive write transaction: commits on success, rolls back on any error."""
+        with self.lock:
+            conn = self._connect()
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                now = time.time()
+                if now - self.last_prune > PRUNE_INTERVAL_SECONDS:
+                    self._delete_expired(conn, now)
+                    self.last_prune = now
+                yield conn
+                conn.execute("COMMIT")
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+
+    @staticmethod
+    def _load(conn, code):
+        row = conn.execute(
+            "SELECT data FROM rooms WHERE code = ? AND updated_at >= ?",
+            (code, time.time() - ROOM_TTL_SECONDS),
+        ).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
+    def _delete_expired(conn, now):
+        conn.execute("DELETE FROM rooms WHERE updated_at < ?", (now - ROOM_TTL_SECONDS,))
+
+    def read(self, code):
+        """Used by polling; never takes the write lock."""
+        with self.lock:
+            data = self._load(self._connect(), code)
+        return json.loads(data) if data else None
+
+    @contextmanager
+    def edit(self, code):
+        with self._write_tx() as conn:
+            before = self._load(conn, code)
+            room = json.loads(before) if before else None
+            yield room
+            if room is not None:
+                after = json.dumps(room)
+                if after != before:
+                    conn.execute(
+                        "UPDATE rooms SET data = ?, updated_at = ? WHERE code = ?",
+                        (after, room["updated_at"], code),
+                    )
+
+    def create(self, build):
+        with self._write_tx() as conn:
+            self._delete_expired(conn, time.time())
+            count = conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
+            if count >= MAX_ROOMS:
                 conn.execute(
-                    "UPDATE rooms SET data = ?, updated_at = ? WHERE code = ?",
-                    (after, room["updated_at"], code),
+                    "DELETE FROM rooms WHERE code IN "
+                    "(SELECT code FROM rooms ORDER BY updated_at LIMIT ?)",
+                    (count - MAX_ROOMS + 1,),
                 )
+            code = random_code()
+            while conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone():
+                code = random_code()
+            room = build(code)
+            conn.execute(
+                "INSERT INTO rooms (code, data, updated_at) VALUES (?, ?, ?)",
+                (code, json.dumps(room), room["updated_at"]),
+            )
+            return room
 
 
-def _read_room(code):
-    """Read-only lookup used by polling; never takes the write lock."""
-    with _db_lock:
-        data = _load_room(_connect_locked(), code)
-    return json.loads(data) if data else None
+default_store = SqliteStore(DB_PATH)
 
 
-def _delete_expired(conn, now):
-    conn.execute("DELETE FROM rooms WHERE updated_at < ?", (now - ROOM_TTL_SECONDS,))
+def _store():
+    return request.environ.get("q21.store") or default_store
 
 
 # ---- Helpers ----
@@ -350,25 +395,6 @@ def _json_body():
 def _hash_token(token):
     # Tokens are 128-bit random values, so a plain fast hash is sufficient here.
     return hashlib.sha256(token.encode("utf-8", "replace")).hexdigest()
-
-
-def _generate_code(conn):
-    for _ in range(50):
-        code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
-        if not conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone():
-            return code
-    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN + 2))
-
-
-def _prune_rooms(conn, now):
-    _delete_expired(conn, now)
-    count = conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
-    if count >= MAX_ROOMS:
-        conn.execute(
-            "DELETE FROM rooms WHERE code IN "
-            "(SELECT code FROM rooms ORDER BY updated_at LIMIT ?)",
-            (count - MAX_ROOMS + 1,),
-        )
 
 
 def _get_player_token():
@@ -604,16 +630,16 @@ def create_room():
         pack_id = "icebreakers"
     now = time.time()
 
-    with _write_tx() as conn:
-        _prune_rooms(conn, now)
-        code = _generate_code(conn)
-        token = secrets.token_urlsafe(16)
-        room = {
+    token = secrets.token_urlsafe(16)
+
+    def build(code):
+        return {
             "code": code,
             "status": "waiting",
             "round": 1,
             "pack_id": pack_id,
             "players": {
+                # Only a hash of the token is stored, never the token itself.
                 "p1": {"name": name, "token_hash": _hash_token(token)},
                 "p2": None,
             },
@@ -623,17 +649,11 @@ def create_room():
             "created_at": now,
             "updated_at": now,
         }
-        conn.execute(
-            "INSERT INTO rooms (code, data, updated_at) VALUES (?, ?, ?)",
-            (code, json.dumps(room), now),
-        )
-        return jsonify(
-            {
-                "token": token,
-                "role": "p1",
-                "state": _serialize_room(room, "p1"),
-            }
-        ), 201
+
+    room = _store().create(build)
+    return jsonify(
+        {"token": token, "role": "p1", "state": _serialize_room(room, "p1")}
+    ), 201
 
 
 @app.route("/api/rooms/<code>/join", methods=["POST"])
@@ -644,7 +664,7 @@ def join_room(code):
     existing_token = _clean_text(data.get("token"), 64) or _get_player_token()
     now = time.time()
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found. Double-check the code."}), 404
 
@@ -680,7 +700,7 @@ def join_room(code):
 def room_state(code):
     code = _clean_text(code, 12).upper()
     token = _get_player_token()
-    room = _read_room(code)
+    room = _store().read(code)
     if not room:
         return jsonify({"error": "Room expired or not found."}), 404
     role = _identify_role(room, token)
@@ -699,7 +719,7 @@ def change_pack(code):
     if pack_id not in PACK_MAP:
         return jsonify({"error": "Invalid topic pack."}), 400
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -728,7 +748,7 @@ def draw_next(code):
     shuffle = bool(data.get("shuffle", False))
     skip_current = bool(data.get("skip", False))
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -763,7 +783,7 @@ def set_custom_question(code):
     if not text:
         return jsonify({"error": "Type a question first."}), 400
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -807,7 +827,7 @@ def submit_answer(code):
     if not answer:
         return jsonify({"error": "Write your answer before locking it in."}), 400
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -832,7 +852,7 @@ def toggle_favorite(code):
     data = _json_body()
     qid = _clean_text(data.get("id"), 16)
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -859,7 +879,7 @@ def set_reaction(code):
     if emoji and emoji not in REACTION_SET:
         return jsonify({"error": "That reaction isn't available."}), 400
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -880,7 +900,7 @@ def end_to_recap(code):
     code = _clean_text(code, 12).upper()
     token = _get_player_token()
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)
@@ -901,7 +921,7 @@ def restart_round(code):
     data = _json_body()
     pack_id = _clean_text(data.get("pack_id"), 24)
 
-    with _room_tx(code) as room:
+    with _store().edit(code) as room:
         if not room:
             return jsonify({"error": "Room not found."}), 404
         role = _identify_role(room, token)

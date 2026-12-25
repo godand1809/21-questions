@@ -34,7 +34,7 @@ assert P('',name='x'*20000).status_code==413
 assert G(k,'t\xe9').status_code==403
 assert c.get('/').headers['Content-Security-Policy'] and G(k,t1).headers['Cache-Control']=='no-store'
 # restart
-A._db['conn'].close(); A._db['conn']=None; assert G(k,t1).json['answered_count']==21
+A.default_store.conn.close(); A.default_store.conn=None; assert G(k,t1).json['answered_count']==21
 # concurrency: no lost updates
 r=P('',name='c').json; kk,tt=r['state']['code'],r['token']; P(f'/{kk}/join')
 def w():
@@ -47,5 +47,5 @@ ttl=A.ROOM_TTL_SECONDS; A.ROOM_TTL_SECONDS=0.0; time.sleep(.05)
 assert G(k,t1).status_code==404; P('',name='z'); assert b'secret' not in open(d+'/t.db','rb').read()
 A.ROOM_TTL_SECONDS=ttl; A.MAX_ROOMS=5
 for _ in range(9): P('')
-assert A._db['conn'].execute('select count(*) from rooms').fetchone()[0]==5
+assert A.default_store.conn.execute('select count(*) from rooms').fetchone()[0]==5
 print('API PASS')

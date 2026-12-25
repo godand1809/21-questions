@@ -3,3 +3,7 @@ __pycache__/
 .venv/
 q21.db*
 .env
+.wrangler/
+.venv-workers/
+python_modules/
+node_modules/

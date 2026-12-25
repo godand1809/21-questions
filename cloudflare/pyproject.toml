@@ -1,0 +1,10 @@
+# Used only by the Cloudflare version. Everything else uses requirements.txt.
+[project]
+name = "21-questions"
+version = "1.0.0"
+description = "Private 2-player 21 Questions game"
+requires-python = ">=3.13"
+dependencies = ["flask>=3.0,<4.0"]
+
+[dependency-groups]
+dev = ["workers-py", "workers-runtime-sdk"]

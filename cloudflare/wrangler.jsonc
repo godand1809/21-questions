@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "21-questions",
+  "main": "src/worker.py",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["python_workers"],
+
+  // The public address. The domain must be active in the same Cloudflare account.
+  "routes": [{ "pattern": "play.via-protege.dev", "custom_domain": true }],
+  "workers_dev": false,
+  "preview_urls": false,
+
+  // One private storage object per room.
+  "durable_objects": {
+    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+
+  // Each visitor may create or join at most 20 rooms a minute.
+  "ratelimits": [
+    { "name": "JOIN_LIMITER", "namespace_id": "2101", "simple": { "limit": 20, "period": 60 } }
+  ]
+}

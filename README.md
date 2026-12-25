@@ -27,18 +27,45 @@ Switch decks before creating a room or anytime during a round:
 ## Run
 
 ```bash
-pip install -r requirements.txt
+python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 ```
 
 ```bash
-gunicorn app:app --workers 2 --threads 4 --bind 0.0.0.0:5000
+.venv/bin/gunicorn app:app --workers 2 --threads 4 --bind 0.0.0.0:5000
 ```
 
 Put it behind HTTPS for real use. Installing as an app and copying invite links both need it.
 
-## Host It on Your Own Subdomain
+## Host It Entirely on Cloudflare
 
-The app needs a small always-on Linux server with Docker. A static website host cannot run it.
+No server needed. The `cloudflare/` folder runs the same `app.py` on Cloudflare Workers, and each room gets its own private storage. Your domain must be active in the same Cloudflare account.
+
+1. In `cloudflare/wrangler.jsonc`, set `pattern` to your own address (it is `play.via-protege.dev` here).
+2. In the Cloudflare dashboard, open **Workers & Pages**, choose **Create application**, then **GitHub**, and pick this repository.
+3. Use these settings, then save and deploy:
+
+| Setting | Value |
+|---|---|
+| Project name | `21-questions` |
+| Build command | leave empty |
+| Deploy command | `uv run pywrangler deploy` |
+| Path (under advanced settings) | `cloudflare` |
+
+Every push to `main` then updates the live game. Good to know:
+
+* Creating or joining rooms is limited to 20 tries a minute per visitor.
+* A room is erased by a timer 6 hours after its last activity. The settings table below is for the server version only.
+* Answers live in your Cloudflare account and are readable by anyone with access to it. Cloudflare may keep recovery history for up to 30 days after a room is erased.
+
+To run it locally (needs [uv](https://docs.astral.sh/uv/) and Node.js 22 or newer), from inside `cloudflare/`:
+
+```bash
+uv run pywrangler dev
+```
+
+## Host It on Your Own Server
+
+This needs a small always-on Linux server with Docker.
 
 1. In your domain's DNS, add an `A` record named `play` pointing to the server's IP address. If the DNS is on Cloudflare, start with the record set to "DNS only".
 2. Allow inbound ports 80 and 443 on the server.
@@ -59,10 +86,16 @@ Caddy fetches the HTTPS certificate automatically. Games live in the `game-data`
 ## Test
 
 ```bash
-python tests/smoke_test.py
+.venv/bin/python tests/smoke_test.py
 ```
 
-## Settings (all optional)
+To play a full game against a running copy of either version:
+
+```bash
+python3 tests/http_test.py http://localhost:8787
+```
+
+## Settings for the Server Version (all optional)
 
 | Variable | Default | What it does |
 |---|---|---|
@@ -71,7 +104,7 @@ python tests/smoke_test.py
 | `PORT` | `5000` | Port for `python app.py`. |
 | `FLASK_DEBUG` | off | Local development only. Never turn it on for a server other people can reach. |
 
-## Your Data
+## Your Data (Server Version)
 
 * Answers are stored **unencrypted** in the SQLite file. Anyone with access to the server account can read them. The file is created readable only by that account.
 * Player tokens are stored as hashes, not in usable form.
