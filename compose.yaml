@@ -1,0 +1,24 @@
+# The game plus Caddy, which obtains and renews the HTTPS certificate by itself.
+services:
+  app:
+    build: .
+    restart: unless-stopped
+    environment:
+      Q21_ROOM_TTL_HOURS: ${Q21_ROOM_TTL_HOURS:-6}
+    volumes:
+      - game-data:/data
+    # No "ports": only Caddy can reach the app.
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    command: caddy reverse-proxy --from ${GAME_DOMAIN:?Set GAME_DOMAIN in .env} --to app:5000
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy-data:/data
+
+volumes:
+  game-data:
+  caddy-data:

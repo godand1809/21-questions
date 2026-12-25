@@ -1,1 +1,80 @@
-# 21-questions
+# 21 Questions — Getting-to-Know-You Mobile PWA (Flask)
+
+A single-file Python/Flask Progressive Web App for private 2-player **21 Questions** (getting-to-know-you & matchmaking) on Android Chrome and iPhone Safari. Players can install it directly to their home screen—no app store required.
+
+## Topic Packs (123 Curated Prompts)
+
+Switch decks before creating a room or anytime during a round:
+
+1. **Icebreakers & Fun** (15) — light, playful, low-pressure warm-ups.
+2. **Deep & Meaningful** (15) — values, life outlook, and emotional connection.
+3. **Flirty & Playful** (15) — light chemistry, dating vibe, and tasteful tension.
+4. **Research-Backed Connection** (15) — inspired by classic interpersonal closeness studies (such as Arthur Aron's 36 Questions paradigm), sequenced from warm-up to deeper self-disclosure unless shuffled.
+5. **Would You Rather** (21) — quick either/or picks with a "why" behind them.
+6. **Dreams & Future** (21) — hopes, plans, and the life you're building.
+7. **Childhood & Nostalgia** (21) — favorite memories and family stories.
+8. **Custom / Mix** — shuffle across every prompt or type your own question for both players to answer.
+
+## Core Features
+
+* **Blind "Both Answer" reveal:** Both players write their answer privately; neither can see the other's response until both lock in.
+* **Reactions:** After the reveal, tap an emoji on your partner's answer. Tap it again to remove it.
+* **Skip / Reroll & Favorites:** Swap out prompts without burning one of the 21 slots, and tap the heart to bookmark standout answers.
+* **End-of-round Recap:** Side-by-side view of every answered question with a **Favorites Only** filter and one-tap **Play Again**.
+* **Print / Save as PDF:** An ink-friendly recap from your browser's own print dialog. It prints what is on screen, so the favorites filter applies.
+* **Rooms survive restarts:** Games are stored in a local SQLite file.
+
+## Run
+
+```bash
+pip install -r requirements.txt
+```
+
+```bash
+gunicorn app:app --workers 2 --threads 4 --bind 0.0.0.0:5000
+```
+
+Put it behind HTTPS for real use. Installing as an app and copying invite links both need it.
+
+## Host It on Your Own Subdomain
+
+The app needs a small always-on Linux server with Docker. A static website host cannot run it.
+
+1. In your domain's DNS, add an `A` record named `play` pointing to the server's IP address. If the DNS is on Cloudflare, start with the record set to "DNS only".
+2. Allow inbound ports 80 and 443 on the server.
+3. On the server, clone this repository, then from inside it:
+
+```bash
+cp .env.example .env
+```
+
+4. Edit `.env` so `GAME_DOMAIN` is your real subdomain, then start it:
+
+```bash
+docker compose up -d --build
+```
+
+Caddy fetches the HTTPS certificate automatically. Games live in the `game-data` volume and survive restarts and updates. To update, run `git pull`, then the same `docker compose` command.
+
+## Test
+
+```bash
+python tests/smoke_test.py
+```
+
+## Settings (all optional)
+
+| Variable | Default | What it does |
+|---|---|---|
+| `Q21_DB_PATH` | `q21.db` beside `app.py` | Where games are stored. `:memory:` writes nothing to disk; use it with `--workers 1`. |
+| `Q21_ROOM_TTL_HOURS` | `6` | Idle hours before a room and its answers are erased. |
+| `PORT` | `5000` | Port for `python app.py`. |
+| `FLASK_DEBUG` | off | Local development only. Never turn it on for a server other people can reach. |
+
+## Your Data
+
+* Answers are stored **unencrypted** in the SQLite file. Anyone with access to the server account can read them. The file is created readable only by that account.
+* Player tokens are stored as hashes, not in usable form.
+* Expired rooms can no longer be opened. They are erased the next time someone uses the app after expiry (checked at most every 10 minutes).
+* Add `q21.db*` to `.gitignore`, and keep the file off any public folder.
+* On hosts with temporary disks, point `Q21_DB_PATH` at a persistent volume or games will vanish on redeploy.
