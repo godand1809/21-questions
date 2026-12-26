@@ -108,7 +108,7 @@ python3 tests/http_test.py http://localhost:8787
 | `Q21_ROOM_TTL_HOURS` | `6` | Idle hours before a room and its answers are erased. |
 | `PORT` | `5000` | Port for `python app.py`. |
 | `Q21_TRUST_PROXY` | off (on in `compose.yaml`) | Set to `1` only when exactly one reverse proxy, such as Caddy, sits in front. The per-visitor limit then uses the visitor's real address. Without a proxy, leave it off, or visitors could fake their address. |
-| `FLASK_DEBUG` | off | Local development only. Never turn it on for a server other people can reach. |
+| `FLASK_DEBUG` | off | Local development only. When on, `python app.py` listens on this machine only (127.0.0.1). Never turn it on for a server other people can reach. |
 
 ## Your Data (Server Version)
 

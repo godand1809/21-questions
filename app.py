@@ -578,10 +578,16 @@ def _add_security_headers(response):
     response.headers["Content-Security-Policy"] = (
         "default-src 'self'; "
         "style-src 'self' 'unsafe-inline'; "
-        "script-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; "  # No inline scripts: the page's script is /app.js
         "img-src 'self' data:; "
-        "connect-src 'self';"
+        "connect-src 'self'; "
+        "object-src 'none'; "
+        "base-uri 'none'; "
+        "form-action 'self'; "
+        "frame-ancestors 'none';"
     )
+    # Browsers only honor this over HTTPS, so it is harmless on plain-HTTP local runs.
+    response.headers["Strict-Transport-Security"] = "max-age=31536000"
     if request.path.startswith("/api/"):
         response.headers["Cache-Control"] = "no-store"  # Private answers never hit a cache
     return response
@@ -986,7 +992,7 @@ def restart_round(code):
 
 
 # ---- Frontend (single-file mobile-first PWA) ----
-INDEX_HTML = r"""<!DOCTYPE html>
+PAGE_SOURCE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -2258,13 +2264,25 @@ INDEX_HTML = r"""<!DOCTYPE html>
 </html>
 """.replace("__REACTIONS_JSON__", json.dumps(REACTIONS))
 
+# The script is served as its own file (/app.js) so the page's security policy can
+# forbid inline scripts: any injected <script> tag would then be refused by the browser.
+_page_head, _page_rest = PAGE_SOURCE.split("  <script>\n", 1)
+APP_JS, _page_tail = _page_rest.split("  </script>\n", 1)
+INDEX_HTML = _page_head + '  <script src="/app.js"></script>\n' + _page_tail
+
 
 @app.route("/")
 def index():
     return Response(INDEX_HTML, mimetype="text/html; charset=utf-8")
 
 
+@app.route("/app.js")
+def app_js():
+    return Response(APP_JS, mimetype="application/javascript")
+
+
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", "5000"))
     debug = os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true")
-    app.run(host="0.0.0.0", port=port, debug=debug)
+    # The debugger can run code, so in debug mode listen on this machine only.
+    app.run(host="127.0.0.1" if debug else "0.0.0.0", port=port, debug=debug)

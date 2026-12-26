@@ -34,6 +34,11 @@ assert c.post('/api/rooms',json=[1]).status_code==201
 assert P('',name='x'*20000).status_code==413
 assert G(k,'t\xe9').status_code==403
 assert c.get('/').headers['Content-Security-Policy'] and G(k,t1).headers['Cache-Control']=='no-store'
+# no inline scripts: the page loads /app.js and the policy forbids inline code
+pg=c.get('/'); csp=pg.headers['Content-Security-Policy']; js=c.get('/app.js')
+assert "script-src 'self';" in csp and "frame-ancestors 'none'" in csp and 'max-age=' in pg.headers['Strict-Transport-Security']
+assert b'<script src="/app.js"></script>' in pg.data and pg.data.count(b'<script')==1
+assert js.status_code==200 and js.mimetype=='application/javascript' and b'init();' in js.data and b'__REACTIONS_JSON__' not in js.data
 # restart
 A.default_store.conn.close(); A.default_store.conn=None; assert G(k,t1).json['answered_count']==21
 # concurrency: no lost updates
