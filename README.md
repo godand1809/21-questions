@@ -40,7 +40,7 @@ Put it behind HTTPS for real use. Installing as an app and copying invite links 
 
 No server needed. The `cloudflare/` folder runs the same `app.py` on Cloudflare Workers, and each room gets its own private storage. Your domain must be active in the same Cloudflare account.
 
-1. In `cloudflare/wrangler.jsonc`, set `pattern` to your own address (it is `play.via-protege.dev` here).
+1. In `cloudflare/wrangler.jsonc`, set `pattern` to your own address (it is `21q.via-protege.com` here).
 2. In the Cloudflare dashboard, open **Workers & Pages**, choose **Create application**, then **GitHub**, and pick this repository.
 3. Use these settings, then save and deploy:
 
