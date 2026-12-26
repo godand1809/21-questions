@@ -2,6 +2,7 @@
 import os,sys,tempfile,time,threading,stat,sqlite3,json
 d=tempfile.mkdtemp(); os.environ['Q21_DB_PATH']=d+'/t.db'
 sys.path.insert(0,os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import app as A
+A.MAX_TRIES_PER_MINUTE=1000  # The limit itself is tested at the end
 def C(): return A.app.test_client()
 c=C()
 def P(path,tok=None,**b): return c.post('/api/rooms'+path,json=b,headers={'X-Player-Token':tok or ''})
@@ -45,7 +46,15 @@ assert G(kk,tt).json['round']==201
 # expiry + erase
 ttl=A.ROOM_TTL_SECONDS; A.ROOM_TTL_SECONDS=0.0; time.sleep(.05)
 assert G(k,t1).status_code==404; P('',name='z'); assert b'secret' not in open(d+'/t.db','rb').read()
+# a full server refuses new rooms instead of erasing live ones
 A.ROOM_TTL_SECONDS=ttl; A.MAX_ROOMS=5
-for _ in range(9): P('')
+r=P('',name='keep').json; kc,kt=r['state']['code'],r['token']
+st=[P('').status_code for _ in range(8)]
+assert st.count(201)==3 and st.count(503)==5 and G(kc,kt).status_code==200
 assert A.default_store.conn.execute('select count(*) from rooms').fetchone()[0]==5
+# tokens are read from the header only, never from the address
+assert c.get(f'/api/rooms/{kc}/state?token={kt}').status_code==403
+# per-visitor limit on creating and joining
+A.default_store.conn.execute('delete from tries'); A.MAX_TRIES_PER_MINUTE=2
+assert [P('/ZZZZZZ/join').status_code for _ in range(3)]==[404,404,429]
 print('API PASS')

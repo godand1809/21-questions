@@ -11,10 +11,18 @@ from contextlib import contextmanager
 from flask import Flask, Response, jsonify, request
 
 app = Flask(__name__)
+if os.environ.get("Q21_TRUST_PROXY", "").lower() in ("1", "true"):
+    # Behind exactly one reverse proxy (Caddy in compose.yaml): take the visitor's
+    # address from the header it sets. Never enable this without a proxy in front.
+    from werkzeug.middleware.proxy_fix import ProxyFix
+
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # Largest legitimate request is well under 16 KB
 
 # ---- Configuration & limits ----
-MAX_ROOMS = 500
+MAX_ROOMS = 500  # When this many rooms are live, new ones are refused (never erased)
+# Each visitor may create or join at most this many rooms a minute.
+MAX_TRIES_PER_MINUTE = 20
 # Idle rooms (and every answer in them) are erased after this long. Default: 6 hours.
 ROOM_TTL_SECONDS = float(os.environ.get("Q21_ROOM_TTL_HOURS", "6")) * 60 * 60
 PRUNE_INTERVAL_SECONDS = 10 * 60
@@ -266,6 +274,10 @@ def random_code():
     return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
 
 
+class RoomsFull(Exception):
+    """Raised instead of erasing live games when MAX_ROOMS rooms already exist."""
+
+
 class SqliteStore:
     """One JSON document per room in SQLite.
 
@@ -298,6 +310,11 @@ class SqliteStore:
             "code TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at REAL NOT NULL)"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS rooms_updated ON rooms (updated_at)")
+        # Recent create/join tries, kept one minute, for the per-visitor limit.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS tries (visitor TEXT NOT NULL, ts REAL NOT NULL)"
+        )
+        conn.execute("CREATE INDEX IF NOT EXISTS tries_visitor ON tries (visitor, ts)")
         self.conn, self.pid, self.last_prune = conn, os.getpid(), 0.0
         return conn
 
@@ -351,16 +368,25 @@ class SqliteStore:
                         (after, room["updated_at"], code),
                     )
 
+    def allow(self, visitor):
+        """Count one create or join try; False once the visitor is over the limit."""
+        with self._write_tx() as conn:
+            now = time.time()
+            conn.execute("DELETE FROM tries WHERE ts < ?", (now - 60,))
+            used = conn.execute(
+                "SELECT COUNT(*) FROM tries WHERE visitor = ?", (visitor,)
+            ).fetchone()[0]
+            if used >= MAX_TRIES_PER_MINUTE:
+                return False
+            conn.execute("INSERT INTO tries (visitor, ts) VALUES (?, ?)", (visitor, now))
+            return True
+
     def create(self, build):
         with self._write_tx() as conn:
             self._delete_expired(conn, time.time())
             count = conn.execute("SELECT COUNT(*) FROM rooms").fetchone()[0]
             if count >= MAX_ROOMS:
-                conn.execute(
-                    "DELETE FROM rooms WHERE code IN "
-                    "(SELECT code FROM rooms ORDER BY updated_at LIMIT ?)",
-                    (count - MAX_ROOMS + 1,),
-                )
+                raise RoomsFull()  # Refuse rather than erase someone's live game
             code = random_code()
             while conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone():
                 code = random_code()
@@ -398,10 +424,22 @@ def _hash_token(token):
 
 
 def _get_player_token():
-    header = request.headers.get("X-Player-Token", "").strip()
-    if header:
-        return header
-    return request.args.get("token", "").strip()
+    # Header only: a token in the address could end up in logs or browser history.
+    return request.headers.get("X-Player-Token", "").strip()
+
+
+def _visitor_allowed():
+    """Per-visitor limit on creating and joining rooms (server version)."""
+    allow = getattr(_store(), "allow", None)
+    if allow is None:
+        return True  # The Cloudflare version enforces its own limit in worker.py
+    address = request.remote_addr or "unknown"
+    # Only a hash of the address is kept, and only for a minute.
+    return allow(hashlib.sha256(address.encode("utf-8", "replace")).hexdigest())
+
+
+def _too_many_tries():
+    return jsonify({"error": "Too many tries. Wait a minute and try again."}), 429
 
 
 def _identify_role(room, token):
@@ -623,6 +661,8 @@ def list_packs():
 
 @app.route("/api/rooms", methods=["POST"])
 def create_room():
+    if not _visitor_allowed():
+        return _too_many_tries()
     data = _json_body()
     name = _clean_text(data.get("name"), MAX_NAME_LEN) or "Player 1"
     pack_id = _clean_text(data.get("pack_id"), 24)
@@ -650,7 +690,10 @@ def create_room():
             "updated_at": now,
         }
 
-    room = _store().create(build)
+    try:
+        room = _store().create(build)
+    except RoomsFull:
+        return jsonify({"error": "The game is full right now. Try again a little later."}), 503
     return jsonify(
         {"token": token, "role": "p1", "state": _serialize_room(room, "p1")}
     ), 201
@@ -658,6 +701,8 @@ def create_room():
 
 @app.route("/api/rooms/<code>/join", methods=["POST"])
 def join_room(code):
+    if not _visitor_allowed():
+        return _too_many_tries()
     code = _clean_text(code, 12).upper()
     data = _json_body()
     name = _clean_text(data.get("name"), MAX_NAME_LEN) or "Player 2"

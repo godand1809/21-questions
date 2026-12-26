@@ -83,6 +83,11 @@ docker compose up -d --build
 
 Caddy fetches the HTTPS certificate automatically. Games live in the `game-data` volume and survive restarts and updates. To update, run `git pull`, then the same `docker compose` command.
 
+Good to know:
+
+* Creating or joining rooms is limited to 20 tries a minute per visitor.
+* At most 500 rooms can be live at once. When that is reached, new rooms are refused until old ones expire; live games are never erased to make room.
+
 ## Test
 
 ```bash
@@ -102,6 +107,7 @@ python3 tests/http_test.py http://localhost:8787
 | `Q21_DB_PATH` | `q21.db` beside `app.py` | Where games are stored. `:memory:` writes nothing to disk; use it with `--workers 1`. |
 | `Q21_ROOM_TTL_HOURS` | `6` | Idle hours before a room and its answers are erased. |
 | `PORT` | `5000` | Port for `python app.py`. |
+| `Q21_TRUST_PROXY` | off (on in `compose.yaml`) | Set to `1` only when exactly one reverse proxy, such as Caddy, sits in front. The per-visitor limit then uses the visitor's real address. Without a proxy, leave it off, or visitors could fake their address. |
 | `FLASK_DEBUG` | off | Local development only. Never turn it on for a server other people can reach. |
 
 ## Your Data (Server Version)

@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     environment:
       Q21_ROOM_TTL_HOURS: ${Q21_ROOM_TTL_HOURS:-6}
+      # Caddy sits in front, so the per-visitor limit reads the address it passes on.
+      Q21_TRUST_PROXY: "1"
     volumes:
       - game-data:/data
     # No "ports": only Caddy can reach the app.
