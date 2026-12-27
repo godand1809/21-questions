@@ -25,6 +25,12 @@ async function call(path, body, token, method = "POST") {
   const headers = { "Content-Type": "application/json" };
   if (token) headers["X-Account-Token"] = token;
   const res = await fetch(BASE + path, { method, headers, body: method === "GET" ? undefined : JSON.stringify(body || {}) });
+  if (res.status === 429) {
+    // The game allows 20 sign-in starts a minute per visitor; this test needs more, so wait.
+    console.log("  (waiting a minute for the per-visitor limit)");
+    await new Promise((r) => setTimeout(r, 61000));
+    return call(path, body, token, method);
+  }
   return { status: res.status, data: await res.json().catch(() => ({})) };
 }
 
