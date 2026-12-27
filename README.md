@@ -23,6 +23,18 @@ Switch decks before creating a room or anytime during a round:
 * **End-of-round Recap:** Side-by-side view of every answered question with a **Favorites Only** filter and one-tap **Play Again**.
 * **Print / Save as PDF:** An ink-friendly recap from your browser's own print dialog. It prints what is on screen, so the favorites filter applies.
 * **Rooms survive restarts:** Games are stored in a local SQLite file.
+* **Share anywhere:** Send a room invite through Telegram, WhatsApp, Signal, Instagram, Snapchat, text or email. Share the game itself on X, Facebook, Threads, Bluesky and Reddit too. Instagram and Signal accept no links from websites, so their buttons open the phone's share menu, and a story picture covers Instagram and Snapchat Stories. Answers are never shared.
+* **Optional sign-in with passkeys:** Face ID, a fingerprint or the phone's PIN, with no password. Signed-in players get their name filled in, finished rounds kept for 30 days, and can pick up a game on another device. Guests play exactly as before.
+
+## Passkey Sign-In
+
+A passkey is a key pair made on the player's own device. The game keeps only the public half, which can check a sign-in but can't make one, so there is no password to leak. Nothing needs setting up with Google, Apple or any other company.
+
+* Signing in is optional. Rooms still erase 6 hours after the last move.
+* A signed-in player's finished rounds, both players' answers included, are kept in their account for 30 days, then erased. The recap screen tells both players this.
+* Players can delete a saved round or their whole account at any time. The passkey itself stays on their phone until they remove it in their password settings.
+* Passkeys only work on the address they were made on. Moving the game to a new address means players make new passkeys.
+* Sign-in data lives in the same place as games: the SQLite file for the server version, and one private storage object in your Cloudflare account for the Cloudflare version.
 
 ## Run
 
@@ -100,6 +112,12 @@ To play a full game against a running copy of either version:
 python3 tests/http_test.py http://localhost:8787
 ```
 
+To check passkey sign-in against a running copy (needs Node.js 20 or newer):
+
+```bash
+node tests/passkey_test.mjs http://localhost:5000
+```
+
 ## Settings for the Server Version (all optional)
 
 | Variable | Default | What it does |
@@ -107,7 +125,8 @@ python3 tests/http_test.py http://localhost:8787
 | `Q21_DB_PATH` | `q21.db` beside `app.py` | Where games are stored. `:memory:` writes nothing to disk; use it with `--workers 1`. |
 | `Q21_ROOM_TTL_HOURS` | `6` | Idle hours before a room and its answers are erased. |
 | `PORT` | `5000` | Port for `python app.py`. |
-| `Q21_TRUST_PROXY` | off (on in `compose.yaml`) | Set to `1` only when exactly one reverse proxy, such as Caddy, sits in front. The per-visitor limit then uses the visitor's real address. Without a proxy, leave it off, or visitors could fake their address. |
+| `Q21_TRUST_PROXY` | off (on in `compose.yaml`) | Set to `1` only when exactly one reverse proxy, such as Caddy, sits in front. The per-visitor limit then uses the visitor's real address, and passkeys see the real `https` address. Without a proxy, leave it off, or visitors could fake their address. |
+| `Q21_PUBLIC_URL` | the address in each request | The game's public address, such as `https://play.example.com`. Used for link previews and passkeys. Set it if either shows the wrong address. |
 | `FLASK_DEBUG` | off | Local development only. When on, `python app.py` listens on this machine only (127.0.0.1). Never turn it on for a server other people can reach. |
 
 ## Your Data (Server Version)

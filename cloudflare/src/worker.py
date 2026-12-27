@@ -2,7 +2,8 @@
 
 Each room lives in its own Durable Object (a tiny private server with its own
 storage), so rooms cannot affect each other, and an alarm erases a room when it
-expires. The Worker in front only routes requests.
+expires. Optional passkey accounts live together in one more Durable Object.
+The Worker in front only routes requests.
 """
 
 import json
@@ -11,10 +12,14 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import app as game
+from js import JSON
 from workers import DurableObject, Response, WorkerEntrypoint, wsgi
 
 ROOM_KEY = "room"
 NEW_ROOM_ATTEMPTS = 5
+ACCOUNTS_NAME = "accounts"
+ACCOUNT_SWEEP_SECONDS = 24 * 60 * 60
+LIMITED_PATHS = ("/join", "/api/account/register/options", "/api/account/login/options")
 
 
 def _json_error(message, status):
@@ -95,20 +100,59 @@ class Room(DurableObject):
             await self.ctx.storage.deleteAll()
 
 
+class Accounts(DurableObject):
+    """All passkey accounts, in this object's private SQLite database."""
+
+    def _query(self, sql, *params):
+        rows = self.ctx.storage.sql.exec(sql, *params).toArray()
+        return json.loads(JSON.stringify(rows))
+
+    def _ensure_schema(self):
+        if not getattr(self, "schema_ready", False):
+            for statement in game.ACCOUNT_SCHEMA:
+                self.ctx.storage.sql.exec(statement)
+            self.schema_ready = True
+
+    async def fetch(self, request):
+        self._ensure_schema()
+
+        @contextmanager
+        def account_tx():
+            yield self._query  # Requests run one at a time here, so no locking is needed
+
+        def bound_app(environ, start_response):
+            environ["q21.account_tx"] = account_tx
+            environ["wsgi.input_terminated"] = True
+            return game.app(environ, start_response)
+
+        response = await wsgi.fetch(bound_app, request, self.env)
+        if not await self.ctx.storage.getAlarm():  # No daily clean-up planned yet
+            await self.ctx.storage.setAlarm(int((time.time() + ACCOUNT_SWEEP_SECONDS) * 1000))
+        return response
+
+    async def alarm(self, *_):
+        """Once a day: erase old sessions, unused sign-in attempts and saved games past 30 days."""
+        self._ensure_schema()
+        game.delete_expired_account_data(self._query, time.time())
+        await self.ctx.storage.setAlarm(int((time.time() + ACCOUNT_SWEEP_SECONDS) * 1000))
+
+
 class Default(WorkerEntrypoint):
     async def fetch(self, request):
         path = urlsplit(request.url).path
+        if path.endswith(LIMITED_PATHS) and not await self._allowed(request):
+            return _json_error("Too many tries. Wait a minute and try again.", 429)
+        if path == "/api/account" or path.startswith("/api/account/"):
+            accounts = self.env.ACCOUNTS.getByName(ACCOUNTS_NAME)
+            return await accounts.fetch(request.js_object)
         if not path.startswith("/api/rooms"):
             return await wsgi.fetch(game.app, request, self.env)  # Page, icon, deck list
 
         creating = path == "/api/rooms"
         if creating and str(getattr(request.method, "value", request.method)) != "POST":
             return _json_error("Method not allowed.", 405)
-        if creating or path.endswith("/join"):
-            visitor = request.headers.get("CF-Connecting-IP") or "local"
-            allowed = await self.env.JOIN_LIMITER.limit(key=visitor)
-            if not allowed.success:
-                return _json_error("Too many tries. Wait a minute and try again.", 429)
+        if creating and not await self._allowed(request):
+            return _json_error("Too many tries. Wait a minute and try again.", 429)
 
         if not creating:
             code = _room_code(path)
@@ -122,3 +166,9 @@ class Default(WorkerEntrypoint):
             if response.status != 409:
                 return response
         return _json_error("Couldn't create a room. Please try again.", 503)
+
+    async def _allowed(self, request):
+        """Each visitor may create or join rooms, or start a sign-in, 20 times a minute."""
+        visitor = request.headers.get("CF-Connecting-IP") or "local"
+        result = await self.env.JOIN_LIMITER.limit(key=visitor)
+        return result.success

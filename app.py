@@ -9,6 +9,7 @@ import string
 import threading
 import time
 from contextlib import contextmanager
+from urllib.parse import urlsplit
 
 from flask import Flask, Response, jsonify, request
 
@@ -18,7 +19,7 @@ if os.environ.get("Q21_TRUST_PROXY", "").lower() in ("1", "true"):
     # address from the header it sets. Never enable this without a proxy in front.
     from werkzeug.middleware.proxy_fix import ProxyFix
 
-    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1)
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 app.config["MAX_CONTENT_LENGTH"] = 16 * 1024  # Largest legitimate request is well under 16 KB
 
 # ---- Configuration & limits ----
@@ -317,6 +318,8 @@ class SqliteStore:
             "CREATE TABLE IF NOT EXISTS tries (visitor TEXT NOT NULL, ts REAL NOT NULL)"
         )
         conn.execute("CREATE INDEX IF NOT EXISTS tries_visitor ON tries (visitor, ts)")
+        for statement in ACCOUNT_SCHEMA:  # Optional passkey sign-in
+            conn.execute(statement)
         self.conn, self.pid, self.last_prune = conn, os.getpid(), 0.0
         return conn
 
@@ -349,6 +352,13 @@ class SqliteStore:
     @staticmethod
     def _delete_expired(conn, now):
         conn.execute("DELETE FROM rooms WHERE updated_at < ?", (now - ROOM_TTL_SECONDS,))
+        delete_expired_account_data(_sqlite_query(conn), now)
+
+    @contextmanager
+    def account_tx(self):
+        """A write transaction for sign-in data, as a query function returning dict rows."""
+        with self._write_tx() as conn:
+            yield _sqlite_query(conn)
 
     def read(self, code):
         """Used by polling; never takes the write lock."""
@@ -398,6 +408,17 @@ class SqliteStore:
                 (code, json.dumps(room), room["updated_at"]),
             )
             return room
+
+
+def _sqlite_query(conn):
+    def q(sql, *params):
+        cursor = conn.execute(sql, params)
+        if cursor.description is None:
+            return []
+        columns = [col[0] for col in cursor.description]
+        return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+    return q
 
 
 default_store = SqliteStore(DB_PATH)
@@ -1203,6 +1224,671 @@ def restart_round(code):
         return jsonify(_serialize_room(room, role))
 
 
+# ---- Optional sign-in with passkeys ----
+# A passkey is a key pair made on the player's own device (unlocked with Face ID, a
+# fingerprint or the phone's PIN). The game stores only the public half, which can
+# check a sign-in but cannot make one, so there is no password to leak.
+# Everything below uses the standard library only, so both versions run it as is.
+SESSION_DAYS = 30
+SAVED_GAME_DAYS = 30
+MAX_SAVED_GAMES = 50
+MAX_SESSIONS_PER_ACCOUNT = 10
+MAX_LIVE_CHALLENGES = 1000
+CHALLENGE_SECONDS = 5 * 60
+MAX_SAVED_GAME_BYTES = 64 * 1024
+ALG_ES256 = -7
+ALG_RS256 = -257
+
+ACCOUNT_SCHEMA = [
+    "CREATE TABLE IF NOT EXISTS accounts (id TEXT PRIMARY KEY, name TEXT NOT NULL, "
+    "created_at REAL NOT NULL, room_code TEXT NOT NULL DEFAULT '', "
+    "room_token TEXT NOT NULL DEFAULT '', room_until REAL NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS passkeys (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, "
+    "public_key TEXT NOT NULL, sign_count INTEGER NOT NULL DEFAULT 0, created_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS passkeys_account ON passkeys (account_id)",
+    "CREATE TABLE IF NOT EXISTS sessions (token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL, "
+    "created_at REAL NOT NULL, expires_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS sessions_account ON sessions (account_id)",
+    "CREATE INDEX IF NOT EXISTS sessions_expiry ON sessions (expires_at)",
+    "CREATE TABLE IF NOT EXISTS challenges (challenge TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+    "account_id TEXT NOT NULL DEFAULT '', name TEXT NOT NULL DEFAULT '', expires_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS challenges_expiry ON challenges (expires_at)",
+    "CREATE TABLE IF NOT EXISTS saved_games (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, "
+    "game_key TEXT NOT NULL, summary TEXT NOT NULL, data TEXT NOT NULL, saved_at REAL NOT NULL, "
+    "expires_at REAL NOT NULL, UNIQUE (account_id, game_key))",
+    "CREATE INDEX IF NOT EXISTS saved_games_account ON saved_games (account_id, saved_at)",
+    "CREATE INDEX IF NOT EXISTS saved_games_expiry ON saved_games (expires_at)",
+]
+
+
+def delete_expired_account_data(q, now):
+    """Erase finished sign-in attempts, old sessions and saved games past 30 days."""
+    q("DELETE FROM challenges WHERE expires_at < ?", now)
+    q("DELETE FROM sessions WHERE expires_at < ?", now)
+    q("DELETE FROM saved_games WHERE expires_at < ?", now)
+
+
+class PasskeyError(Exception):
+    """A sign-in or account creation that must be refused. The message is shown."""
+
+
+def b64url_encode(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def b64url_decode(text, max_len=4096):
+    if not isinstance(text, str) or len(text) > max_len or not re.fullmatch(r"[A-Za-z0-9_-]*", text):
+        raise PasskeyError("The passkey reply was malformed.")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def cbor_decode(data, pos=0, depth=0):
+    """Decode one CBOR item (the compact binary format passkeys use). Returns (item, next_pos)."""
+    if depth > 8 or pos >= len(data):
+        raise PasskeyError("The passkey reply was malformed.")
+    head = data[pos]
+    major, info = head >> 5, head & 0x1F
+    pos += 1
+    if info < 24:
+        value = info
+    elif info in (24, 25, 26, 27):
+        size = 1 << (info - 24)
+        if pos + size > len(data):
+            raise PasskeyError("The passkey reply was malformed.")
+        value = int.from_bytes(data[pos:pos + size], "big")
+        pos += size
+    else:
+        raise PasskeyError("The passkey reply was malformed.")  # Indefinite lengths are not used
+    if major == 0:
+        return value, pos
+    if major == 1:
+        return -1 - value, pos
+    if major in (2, 3):
+        if pos + value > len(data):
+            raise PasskeyError("The passkey reply was malformed.")
+        chunk = bytes(data[pos:pos + value])
+        return (chunk if major == 2 else chunk.decode("utf-8")), pos + value
+    if major in (4, 5):
+        if value > 64:
+            raise PasskeyError("The passkey reply was malformed.")
+        if major == 4:
+            items = []
+            for _ in range(value):
+                item, pos = cbor_decode(data, pos, depth + 1)
+                items.append(item)
+            return items, pos
+        mapping = {}
+        for _ in range(value):
+            key, pos = cbor_decode(data, pos, depth + 1)
+            if not isinstance(key, (int, str)):
+                raise PasskeyError("The passkey reply was malformed.")
+            mapping[key], pos = cbor_decode(data, pos, depth + 1)
+        return mapping, pos
+    if major == 7 and info in (20, 21, 22):
+        return {20: False, 21: True, 22: None}[info], pos
+    raise PasskeyError("The passkey reply was malformed.")
+
+
+# P-256 curve (NIST FIPS 186-4), used by almost every passkey.
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_A = _P256_P - 3
+_P256_B = 0x5AC635D8AA3A93E7B3EBBD55769886BC651D06B0CC53B0F63BCE3C3E27D2604B
+_P256_N = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_G = (
+    0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296,
+    0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5,
+)
+
+
+def _p256_on_curve(point):
+    x, y = point
+    p = _P256_P
+    return 0 <= x < p and 0 <= y < p and (y * y - (x * x * x + _P256_A * x + _P256_B)) % p == 0
+
+
+def _p256_double(pt):
+    """Point doubling in Jacobian coordinates (X, Y, Z), which avoids slow divisions."""
+    x, y, z = pt
+    if y == 0:
+        return (0, 1, 0)
+    p = _P256_P
+    yy = y * y % p
+    s = 4 * x * yy % p
+    zz = z * z % p
+    m = 3 * (x - zz) * (x + zz) % p  # Uses a = -3
+    x3 = (m * m - 2 * s) % p
+    return x3, (m * (s - x3) - 8 * yy * yy) % p, 2 * y * z % p
+
+
+def _p256_add(p1, p2):
+    """Point addition in Jacobian coordinates. Z = 0 means the point at infinity."""
+    if p1[2] == 0:
+        return p2
+    if p2[2] == 0:
+        return p1
+    p = _P256_P
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    z1z1, z2z2 = z1 * z1 % p, z2 * z2 % p
+    u1, u2 = x1 * z2z2 % p, x2 * z1z1 % p
+    s1, s2 = y1 * z2 * z2z2 % p, y2 * z1 * z1z1 % p
+    if u1 == u2:
+        return _p256_double(p1) if s1 == s2 else (0, 1, 0)
+    h, r = (u2 - u1) % p, (s2 - s1) % p
+    hh = h * h % p
+    hhh = h * hh % p
+    v = u1 * hh % p
+    x3 = (r * r - hhh - 2 * v) % p
+    return x3, (r * (v - x3) - s1 * hhh) % p, h * z1 * z2 % p
+
+
+def _p256_double_mul(u1, point_a, u2, point_b):
+    """u1*A + u2*B in one pass (Shamir's trick). Returns the affine x, or None at infinity."""
+    a, b = (point_a[0], point_a[1], 1), (point_b[0], point_b[1], 1)
+    both = _p256_add(a, b)
+    result = (0, 1, 0)
+    for bit in range(max(u1.bit_length(), u2.bit_length()) - 1, -1, -1):
+        result = _p256_double(result)
+        pick = ((u1 >> bit) & 1, (u2 >> bit) & 1)
+        if pick == (1, 1):
+            result = _p256_add(result, both)
+        elif pick == (1, 0):
+            result = _p256_add(result, a)
+        elif pick == (0, 1):
+            result = _p256_add(result, b)
+    if result[2] == 0:
+        return None
+    z_inv = pow(result[2], -1, _P256_P)
+    return result[0] * z_inv * z_inv % _P256_P
+
+
+def _der_ecdsa_signature(sig):
+    """Split an ECDSA signature (ASN.1 DER: SEQUENCE of two INTEGERs) into r and s."""
+    def read_int(pos):
+        if pos + 2 > len(sig) or sig[pos] != 0x02:
+            raise PasskeyError("The passkey signature was malformed.")
+        size = sig[pos + 1]
+        if size == 0 or size > 33 or pos + 2 + size > len(sig):
+            raise PasskeyError("The passkey signature was malformed.")
+        return int.from_bytes(sig[pos + 2:pos + 2 + size], "big"), pos + 2 + size
+
+    if len(sig) < 8 or sig[0] != 0x30 or sig[1] != len(sig) - 2:
+        raise PasskeyError("The passkey signature was malformed.")
+    r, pos = read_int(2)
+    s, pos = read_int(pos)
+    if pos != len(sig):
+        raise PasskeyError("The passkey signature was malformed.")
+    return r, s
+
+
+def verify_es256(key, message, signature):
+    """ECDSA P-256 with SHA-256: True only for a valid signature by this key."""
+    point = (key["x"], key["y"])
+    if not _p256_on_curve(point):
+        return False
+    try:
+        r, s = _der_ecdsa_signature(signature)
+    except PasskeyError:
+        return False
+    n = _P256_N
+    if not (1 <= r < n and 1 <= s < n):
+        return False
+    e = int.from_bytes(hashlib.sha256(message).digest(), "big")
+    w = pow(s, -1, n)
+    x = _p256_double_mul(e * w % n, _P256_G, r * w % n, point)
+    return x is not None and x % n == r
+
+
+_SHA256_DIGEST_INFO = bytes.fromhex("3031300d060960864801650304020105000420")
+
+
+def verify_rs256(key, message, signature):
+    """RSA PKCS#1 v1.5 with SHA-256 (used by some Windows computers)."""
+    n, e = key["n"], key["e"]
+    size = (n.bit_length() + 7) // 8
+    if n.bit_length() < 2048 or e < 3 or len(signature) != size:
+        return False
+    s = int.from_bytes(signature, "big")
+    if s >= n:
+        return False
+    padded = pow(s, e, n).to_bytes(size, "big")
+    tail = _SHA256_DIGEST_INFO + hashlib.sha256(message).digest()
+    expected = b"\x00\x01" + b"\xff" * (size - len(tail) - 3) + b"\x00" + tail
+    return secrets.compare_digest(padded, expected)
+
+
+def parse_cose_key(cose):
+    """Turn the passkey's public key (COSE format) into a small JSON-safe dict."""
+    if not isinstance(cose, dict):
+        raise PasskeyError("This passkey type isn't supported.")
+    kty, alg = cose.get(1), cose.get(3)
+    if kty == 2 and alg == ALG_ES256 and cose.get(-1) == 1:
+        x, y = cose.get(-2), cose.get(-3)
+        if not (isinstance(x, bytes) and isinstance(y, bytes) and len(x) == 32 and len(y) == 32):
+            raise PasskeyError("This passkey type isn't supported.")
+        key = {"alg": ALG_ES256, "x": int.from_bytes(x, "big"), "y": int.from_bytes(y, "big")}
+        if not _p256_on_curve((key["x"], key["y"])):
+            raise PasskeyError("This passkey type isn't supported.")
+        return key
+    if kty == 3 and alg == ALG_RS256:
+        n, e = cose.get(-1), cose.get(-2)
+        if not (isinstance(n, bytes) and isinstance(e, bytes) and len(n) >= 256 and 0 < len(e) <= 8):
+            raise PasskeyError("This passkey type isn't supported.")
+        return {"alg": ALG_RS256, "n": int.from_bytes(n, "big"), "e": int.from_bytes(e, "big")}
+    raise PasskeyError("This passkey type isn't supported.")
+
+
+def verify_signature(key, message, signature):
+    if key.get("alg") == ALG_ES256:
+        return verify_es256(key, message, signature)
+    if key.get("alg") == ALG_RS256:
+        return verify_rs256(key, message, signature)
+    return False
+
+
+def _key_to_json(key):
+    return json.dumps({k: (str(v) if k != "alg" else v) for k, v in key.items()})
+
+
+def _key_from_json(text):
+    data = json.loads(text)
+    return {k: (int(v) if k != "alg" else v) for k, v in data.items()}
+
+
+def _relying_party():
+    """The site's own address: passkeys only work for the site they were made on."""
+    parts = urlsplit(_public_url())
+    return f"{parts.scheme}://{parts.netloc}", parts.hostname or ""
+
+
+def _check_client_data(client_data_raw, kind, challenge):
+    try:
+        client_data = json.loads(client_data_raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise PasskeyError("The passkey reply was malformed.")
+    origin, _ = _relying_party()
+    if not isinstance(client_data, dict) or client_data.get("type") != kind:
+        raise PasskeyError("The passkey reply was malformed.")
+    if not secrets.compare_digest(str(client_data.get("challenge", "")), challenge):
+        raise PasskeyError("That sign-in attempt expired. Please try again.")
+    if client_data.get("origin") != origin:
+        raise PasskeyError("This passkey belongs to a different site.")
+
+
+def _check_authenticator_data(auth_data):
+    """Check the device's report: right site, player present and verified. Returns flags."""
+    _, rp_id = _relying_party()
+    if len(auth_data) < 37:
+        raise PasskeyError("The passkey reply was malformed.")
+    if not secrets.compare_digest(auth_data[:32], hashlib.sha256(rp_id.encode()).digest()):
+        raise PasskeyError("This passkey belongs to a different site.")
+    flags = auth_data[32]
+    if not flags & 0x01 or not flags & 0x04:  # User present, user verified
+        raise PasskeyError("Your device didn't confirm it was you. Please try again.")
+    return flags
+
+
+def _take_challenge(challenge, kind):
+    """Use a challenge exactly once, in its own transaction, so even a failed try spends it."""
+    with _account_tx() as q:
+        rows = q(
+            "SELECT kind, account_id, name, expires_at FROM challenges WHERE challenge = ?",
+            challenge,
+        )
+        q("DELETE FROM challenges WHERE challenge = ?", challenge)
+    if not rows or rows[0]["kind"] != kind or float(rows[0]["expires_at"]) < time.time():
+        raise PasskeyError("That sign-in attempt expired. Please try again.")
+    return rows[0]
+
+
+def _new_challenge(q, kind, account_id="", name=""):
+    now = time.time()
+    delete_expired_account_data(q, now)
+    live = q("SELECT COUNT(*) AS c FROM challenges")[0]["c"]
+    if int(live) >= MAX_LIVE_CHALLENGES:
+        return None
+    challenge = b64url_encode(secrets.token_bytes(32))
+    q(
+        "INSERT INTO challenges (challenge, kind, account_id, name, expires_at) VALUES (?, ?, ?, ?, ?)",
+        challenge, kind, account_id, name, now + CHALLENGE_SECONDS,
+    )
+    return challenge
+
+
+def _start_session(q, account_id):
+    """Make a sign-in token for this device. Only its hash is stored."""
+    now = time.time()
+    token = secrets.token_urlsafe(24)
+    q(
+        "INSERT INTO sessions (token_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        _hash_token(token), account_id, now, now + SESSION_DAYS * 86400,
+    )
+    old = q(
+        "SELECT token_hash FROM sessions WHERE account_id = ? ORDER BY created_at DESC",
+        account_id,
+    )[MAX_SESSIONS_PER_ACCOUNT:]
+    for row in old:
+        q("DELETE FROM sessions WHERE token_hash = ?", row["token_hash"])
+    return token
+
+
+def _account_tx():
+    """Account storage: Cloudflare passes its own; the server version uses the SQLite file."""
+    factory = request.environ.get("q21.account_tx")
+    return factory() if factory else default_store.account_tx()
+
+
+def _signed_in_account(q):
+    token = request.headers.get("X-Account-Token", "").strip()
+    if not token or len(token) > 128:
+        return None
+    rows = q(
+        "SELECT a.id, a.name, a.created_at, a.room_code, a.room_token, a.room_until "
+        "FROM sessions s JOIN accounts a ON a.id = s.account_id "
+        "WHERE s.token_hash = ? AND s.expires_at >= ?",
+        _hash_token(token), time.time(),
+    )
+    return rows[0] if rows else None
+
+
+def _not_signed_in():
+    return jsonify({"error": "Please sign in again."}), 401
+
+
+def _account_out(q, account):
+    games = q(
+        "SELECT id, summary, saved_at FROM saved_games WHERE account_id = ? AND expires_at >= ? "
+        "ORDER BY saved_at DESC",
+        account["id"], time.time(),
+    )
+    room = None
+    if account["room_code"] and float(account["room_until"]) >= time.time():
+        room = {"code": account["room_code"], "token": account["room_token"]}
+    return {
+        "name": account["name"],
+        "games": [
+            dict(json.loads(g["summary"]), id=g["id"], saved_at=float(g["saved_at"])) for g in games
+        ],
+        "room": room,
+        "saved_game_days": SAVED_GAME_DAYS,
+    }
+
+
+@app.route("/api/account/register/options", methods=["POST"])
+def passkey_register_options():
+    if not _visitor_allowed():
+        return _too_many_tries()
+    name = _clean_text(_json_body().get("name"), MAX_NAME_LEN)
+    if not name:
+        return jsonify({"error": "Type a name first."}), 400
+    account_id = b64url_encode(secrets.token_bytes(16))
+    with _account_tx() as q:
+        challenge = _new_challenge(q, "register", account_id, name)
+    if not challenge:
+        return jsonify({"error": "Sign-in is busy right now. Try again in a few minutes."}), 503
+    _, rp_id = _relying_party()
+    return jsonify(
+        {
+            "challenge": challenge,
+            "rp": {"name": "21 Questions", "id": rp_id},
+            "user": {"id": account_id, "name": name, "displayName": name},
+            "pubKeyCredParams": [
+                {"type": "public-key", "alg": ALG_ES256},
+                {"type": "public-key", "alg": ALG_RS256},
+            ],
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": True,
+                "userVerification": "required",
+            },
+            "attestation": "none",
+            "timeout": 120000,
+        }
+    )
+
+
+@app.route("/api/account/register", methods=["POST"])
+def passkey_register():
+    data = _json_body()
+    cred = data.get("credential") if isinstance(data.get("credential"), dict) else {}
+    try:
+        challenge = str(data.get("challenge", ""))[:64]
+        client_data_raw = b64url_decode(cred.get("clientDataJSON"))
+        attestation = b64url_decode(cred.get("attestationObject"), 8192)
+        pending = _take_challenge(challenge, "register")
+        with _account_tx() as q:
+            _check_client_data(client_data_raw, "webauthn.create", challenge)
+            att, _ = cbor_decode(attestation)
+            auth_data = att.get("authData") if isinstance(att, dict) else None
+            if not isinstance(auth_data, bytes):
+                raise PasskeyError("The passkey reply was malformed.")
+            flags = _check_authenticator_data(auth_data)
+            if not flags & 0x40 or len(auth_data) < 55:  # Must carry the new public key
+                raise PasskeyError("The passkey reply was malformed.")
+            id_len = int.from_bytes(auth_data[53:55], "big")
+            cred_id = auth_data[55:55 + id_len]
+            if not 16 <= id_len <= 1023 or len(cred_id) != id_len:
+                raise PasskeyError("The passkey reply was malformed.")
+            if b64url_encode(cred_id) != cred.get("id"):
+                raise PasskeyError("The passkey reply was malformed.")
+            cose, _ = cbor_decode(auth_data, 55 + id_len)
+            key = parse_cose_key(cose)
+            passkey_id = b64url_encode(cred_id)
+            if q("SELECT 1 AS x FROM passkeys WHERE id = ?", passkey_id):
+                raise PasskeyError("This passkey already has an account. Tap Sign In instead.")
+            now = time.time()
+            account_id, name = pending["account_id"], pending["name"]
+            q("INSERT INTO accounts (id, name, created_at) VALUES (?, ?, ?)", account_id, name, now)
+            q(
+                "INSERT INTO passkeys (id, account_id, public_key, sign_count, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                passkey_id, account_id, _key_to_json(key),
+                int.from_bytes(auth_data[33:37], "big"), now,
+            )
+            token = _start_session(q, account_id)
+            account = q("SELECT * FROM accounts WHERE id = ?", account_id)[0]
+            return jsonify({"token": token, "account": _account_out(q, account)}), 201
+    except PasskeyError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/account/login/options", methods=["POST"])
+def passkey_login_options():
+    if not _visitor_allowed():
+        return _too_many_tries()
+    with _account_tx() as q:
+        challenge = _new_challenge(q, "login")
+    if not challenge:
+        return jsonify({"error": "Sign-in is busy right now. Try again in a few minutes."}), 503
+    _, rp_id = _relying_party()
+    return jsonify(
+        {"challenge": challenge, "rpId": rp_id, "userVerification": "required", "timeout": 120000}
+    )
+
+
+@app.route("/api/account/login", methods=["POST"])
+def passkey_login():
+    data = _json_body()
+    cred = data.get("credential") if isinstance(data.get("credential"), dict) else {}
+    try:
+        challenge = str(data.get("challenge", ""))[:64]
+        passkey_id = str(cred.get("id", ""))[:1400]
+        client_data_raw = b64url_decode(cred.get("clientDataJSON"))
+        auth_data = b64url_decode(cred.get("authenticatorData"))
+        signature = b64url_decode(cred.get("signature"), 1024)
+        user_handle = b64url_decode(cred.get("userHandle") or "", 128)
+        _take_challenge(challenge, "login")
+        with _account_tx() as q:
+            _check_client_data(client_data_raw, "webauthn.get", challenge)
+            _check_authenticator_data(auth_data)
+            rows = q(
+                "SELECT account_id, public_key, sign_count FROM passkeys WHERE id = ?", passkey_id
+            )
+            if not rows:
+                raise PasskeyError("This passkey isn't linked to an account here.")
+            row = rows[0]
+            if user_handle and b64url_encode(user_handle) != row["account_id"]:
+                raise PasskeyError("This passkey isn't linked to an account here.")
+            message = auth_data + hashlib.sha256(client_data_raw).digest()
+            if not verify_signature(_key_from_json(row["public_key"]), message, signature):
+                raise PasskeyError("That passkey couldn't be checked. Please try again.")
+            count, stored = int.from_bytes(auth_data[33:37], "big"), int(row["sign_count"])
+            if (count or stored) and count <= stored:
+                # A counter that goes backwards can mean a copied key, so refuse it.
+                raise PasskeyError("That passkey couldn't be checked. Please try again.")
+            q("UPDATE passkeys SET sign_count = ? WHERE id = ?", count, passkey_id)
+            token = _start_session(q, row["account_id"])
+            account = q("SELECT * FROM accounts WHERE id = ?", row["account_id"])[0]
+            return jsonify({"token": token, "account": _account_out(q, account)})
+    except PasskeyError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+@app.route("/api/account", methods=["GET"])
+def account_info():
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        return jsonify(_account_out(q, account))
+
+
+@app.route("/api/account/logout", methods=["POST"])
+def account_logout():
+    token = request.headers.get("X-Account-Token", "").strip()
+    with _account_tx() as q:
+        if token:
+            q("DELETE FROM sessions WHERE token_hash = ?", _hash_token(token))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/account/delete", methods=["POST"])
+def account_delete():
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        for table in ("saved_games", "sessions", "passkeys"):
+            q(f"DELETE FROM {table} WHERE account_id = ?", account["id"])
+        q("DELETE FROM accounts WHERE id = ?", account["id"])
+    return jsonify({"ok": True})
+
+
+@app.route("/api/account/room", methods=["POST"])
+def account_set_room():
+    """Remember the room this player is in, so another signed-in device can rejoin it."""
+    data = _json_body()
+    code = _clean_text(data.get("code"), 12).upper()
+    token = _clean_text(data.get("token"), 64)
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        until = time.time() + ROOM_TTL_SECONDS if code and token else 0
+        q(
+            "UPDATE accounts SET room_code = ?, room_token = ?, room_until = ? WHERE id = ?",
+            code if until else "", token if until else "", until, account["id"],
+        )
+    return jsonify({"ok": True})
+
+
+def _clean_round(value):
+    try:
+        return max(1, min(int(value), 100000))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _clean_saved_game(data):
+    items = data.get("items") if isinstance(data.get("items"), list) else []
+    clean_items = []
+    for item in items[: MAX_QUESTIONS + 9]:
+        if not isinstance(item, dict):
+            continue
+        text = _clean_text(item.get("text"), MAX_QUESTION_LEN)
+        if text:
+            clean_items.append(
+                {
+                    "text": text,
+                    "my_answer": _clean_text(item.get("my_answer"), MAX_ANSWER_LEN),
+                    "partner_answer": _clean_text(item.get("partner_answer"), MAX_ANSWER_LEN),
+                    "favorite": bool(item.get("favorite")),
+                }
+            )
+    return {
+        "code": _clean_text(data.get("code"), 12).upper(),
+        "round": _clean_round(data.get("round")),
+        "me": _clean_text(data.get("me"), MAX_NAME_LEN),
+        "partner": _clean_text(data.get("partner"), MAX_NAME_LEN),
+        "items": clean_items,
+    }
+
+
+@app.route("/api/account/games", methods=["POST"])
+def account_save_game():
+    request.max_content_length = MAX_SAVED_GAME_BYTES  # A full round is larger than other requests
+    game = _clean_saved_game(_json_body())
+    if not game["code"] or not game["items"]:
+        return jsonify({"error": "Nothing to save yet."}), 400
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        now = time.time()
+        summary = {
+            "partner": game["partner"],
+            "count": len(game["items"]),
+            "favorites": sum(1 for item in game["items"] if item["favorite"]),
+        }
+        game_key = f"{game['code']}:{game['round']}"
+        existing = q(
+            "SELECT id FROM saved_games WHERE account_id = ? AND game_key = ?", account["id"], game_key
+        )
+        game_id = existing[0]["id"] if existing else secrets.token_hex(8)
+        q("DELETE FROM saved_games WHERE id = ?", game_id)
+        q(
+            "INSERT INTO saved_games (id, account_id, game_key, summary, data, saved_at, expires_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            game_id, account["id"], game_key, json.dumps(summary), json.dumps(game), now,
+            now + SAVED_GAME_DAYS * 86400,
+        )
+        extra = q(
+            "SELECT id FROM saved_games WHERE account_id = ? ORDER BY saved_at DESC",
+            account["id"],
+        )[MAX_SAVED_GAMES:]
+        for row in extra:
+            q("DELETE FROM saved_games WHERE id = ?", row["id"])
+        return jsonify({"id": game_id, "account": _account_out(q, account)})
+
+
+@app.route("/api/account/games/<game_id>", methods=["GET"])
+def account_get_game(game_id):
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        rows = q(
+            "SELECT data, saved_at FROM saved_games WHERE id = ? AND account_id = ? AND expires_at >= ?",
+            _clean_text(game_id, 32), account["id"], time.time(),
+        )
+        if not rows:
+            return jsonify({"error": "That saved game is gone."}), 404
+        return jsonify(dict(json.loads(rows[0]["data"]), saved_at=float(rows[0]["saved_at"])))
+
+
+@app.route("/api/account/games/<game_id>/delete", methods=["POST"])
+def account_delete_game(game_id):
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        q(
+            "DELETE FROM saved_games WHERE id = ? AND account_id = ?",
+            _clean_text(game_id, 32), account["id"],
+        )
+        return jsonify(_account_out(q, account))
+
+
 # ---- Frontend (single-file mobile-first PWA) ----
 PAGE_SOURCE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -1836,6 +2522,42 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       <p class="hint">Tip: Open Share → Add to Home Screen to install on iPhone or Android.</p>
     </section>
 
+    <!-- OPTIONAL ACCOUNT (passkeys) -->
+    <section id="accountView" class="card hidden">
+      <div id="accountSignedOut">
+        <h2>Your account (optional)</h2>
+        <p class="sub">Sign in with a passkey: Face ID, a fingerprint or your phone's PIN, with no password. Your name fills in, finished rounds are kept for 30 days, and you can pick up a game on another device.</p>
+        <div class="btn-row">
+          <button id="signInBtn" class="btn btn-secondary" type="button">Sign In</button>
+          <button id="showCreateAccountBtn" class="btn btn-secondary" type="button">Create Account</button>
+        </div>
+        <form id="createAccountForm" class="hidden" style="margin-top:12px;">
+          <label for="accountName">Your name</label>
+          <input id="accountName" type="text" maxlength="24" placeholder="e.g. Alex" autocomplete="nickname" />
+          <button class="btn btn-primary" type="submit">Make My Passkey</button>
+        </form>
+      </div>
+      <div id="accountSignedIn" class="hidden">
+        <div class="row" style="justify-content:space-between;">
+          <h2 style="margin:0;">Hi, <span id="accountNameLabel"></span></h2>
+          <button id="signOutBtn" class="btn btn-ghost btn-sm" type="button">Sign Out</button>
+        </div>
+        <p class="sub" id="savedGamesNote" style="margin-top:8px;"></p>
+        <div id="savedGamesList" class="history-list"></div>
+        <button id="deleteAccountBtn" class="btn btn-ghost" style="margin-top:12px;" type="button">Delete My Account</button>
+      </div>
+    </section>
+
+    <!-- A SAVED ROUND -->
+    <section id="savedGameView" class="card hidden">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+        <h2 style="margin:0;" id="savedGameTitle">Saved round</h2>
+        <button id="savedGameBackBtn" class="btn btn-ghost btn-sm" type="button">Back</button>
+      </div>
+      <p class="sub" id="savedGameSub"></p>
+      <div id="savedGameList" class="history-list"></div>
+    </section>
+
     <!-- ACTIVE ROOM -->
     <section id="roomView" class="hidden" style="display:flex;flex-direction:column;gap:14px;">
       <!-- Header & Progress -->
@@ -1946,6 +2668,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       <div id="recapCard" class="card hidden">
         <h2 style="font-size:1.35rem;">Round Recap</h2>
         <p class="sub" id="recapSub"></p>
+        <p class="sub no-print" id="recapSaveNote"></p>
         <p class="sub print-only" id="printMeta"></p>
         <div class="btn-row no-print" style="margin-bottom:8px;">
           <button id="restartBtn" class="btn btn-primary" type="button">Play Again</button>
@@ -2035,10 +2758,12 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       function saveSession(code, token) {
         session = { code, token };
         try { localStorage.setItem(STORAGE_KEY, JSON.stringify(session)); } catch (_) {}
+        rememberRoom(code, token);
       }
       function clearSession() {
         session = null;
         try { localStorage.removeItem(STORAGE_KEY); } catch (_) {}
+        rememberRoom(null);
       }
       function loadSession() {
         try {
@@ -2166,6 +2891,8 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
 
       function renderHome() {
         $("homeView").classList.remove("hidden");
+        $("savedGameView").classList.add("hidden");
+        renderAccount();
         $("roomView").classList.add("hidden");
         $("livePill").classList.add("hidden");
         $("leaveBtn").classList.add("hidden");
@@ -2175,6 +2902,8 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         latestState = s;
         showError("");
         $("homeView").classList.add("hidden");
+        $("accountView").classList.add("hidden");
+        $("savedGameView").classList.add("hidden");
         $("roomView").classList.remove("hidden");
         $("livePill").classList.remove("hidden");
         $("leaveBtn").classList.remove("hidden");
@@ -2230,6 +2959,8 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
 
         if (s.status === "recap") {
           $("recapCard").classList.remove("hidden");
+          $("recapSaveNote").textContent = recapSaveNote();
+          saveFinishedRound(s);
           $("recapSub").textContent = `You answered ${s.answered_count} ${s.answered_count === 1 ? "question" : "questions"} together (${s.favorites_count} favorited).`;
           $("printMeta").textContent = `${s.players.me} & ${s.players.partner || "Partner"} · Round ${s.round} · ${new Date().toLocaleDateString()}`;
           $("favFilterBtn").textContent = showFavsOnly ? "Show All" : "Favorites Only";
@@ -2492,6 +3223,294 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       });
 
       $("printBtn").addEventListener("click", () => window.print());
+
+      // ---- Optional passkey sign-in ----
+      const ACCOUNT_KEY = "q21_account_v1";
+      const passkeysSupported = !!(window.PublicKeyCredential && navigator.credentials
+        && navigator.credentials.create && navigator.credentials.get);
+      let account = null; // { name, games, room, saved_game_days }
+      let accountToken = null;
+      const savedRounds = new Set();
+
+      function fromB64u(text) {
+        const b64 = String(text).replace(/-/g, "+").replace(/_/g, "/");
+        const bin = atob(b64 + "=".repeat((4 - (b64.length % 4)) % 4));
+        return Uint8Array.from(bin, (ch) => ch.charCodeAt(0)).buffer;
+      }
+
+      function toB64u(buffer) {
+        let bin = "";
+        new Uint8Array(buffer).forEach((byte) => { bin += String.fromCharCode(byte); });
+        return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      }
+
+      async function accountApi(path, options = {}) {
+        const headers = Object.assign({ "Content-Type": "application/json" }, options.headers || {});
+        if (accountToken) headers["X-Account-Token"] = accountToken;
+        const res = await fetch(path, Object.assign({}, options, { headers }));
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 401 && accountToken) {
+          forgetAccount(); // The sign-in expired or was removed
+        }
+        if (!res.ok) {
+          const err = new Error(data.error || "Something went wrong.");
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+
+      function forgetAccount() {
+        account = null;
+        accountToken = null;
+        try { localStorage.removeItem(ACCOUNT_KEY); } catch (_) {}
+        renderAccount();
+      }
+
+      function useAccount(token, info) {
+        accountToken = token || accountToken;
+        account = info;
+        try { localStorage.setItem(ACCOUNT_KEY, accountToken); } catch (_) {}
+        renderAccount();
+        // Remember the room this device is in, so another signed-in device can rejoin it.
+        if (session) rememberRoom(session.code, session.token);
+      }
+
+      function rememberRoom(code, token) {
+        if (!accountToken) return;
+        accountApi("/api/account/room", {
+          method: "POST",
+          body: JSON.stringify(code ? { code, token } : {}),
+        }).catch(() => {});
+      }
+
+      function passkeyErrorMessage(err) {
+        if (err && (err.name === "NotAllowedError" || err.name === "AbortError")) {
+          return "The passkey step was canceled or timed out. Try again when you're ready.";
+        }
+        if (err && err.name === "InvalidStateError") {
+          return "This device already has a passkey for 21 Questions. Tap Sign In instead.";
+        }
+        return (err && err.status && err.message) || "Your device couldn't use a passkey here.";
+      }
+
+      async function createAccount(name) {
+        const opts = await accountApi("/api/account/register/options", {
+          method: "POST",
+          body: JSON.stringify({ name }),
+        });
+        const publicKey = Object.assign({}, opts, {
+          challenge: fromB64u(opts.challenge),
+          user: Object.assign({}, opts.user, { id: fromB64u(opts.user.id) }),
+        });
+        const cred = await navigator.credentials.create({ publicKey });
+        const res = await accountApi("/api/account/register", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge: opts.challenge,
+            credential: {
+              id: toB64u(cred.rawId),
+              clientDataJSON: toB64u(cred.response.clientDataJSON),
+              attestationObject: toB64u(cred.response.attestationObject),
+            },
+          }),
+        });
+        useAccount(res.token, res.account);
+        showToast(`Signed in as ${res.account.name}`);
+      }
+
+      async function signIn() {
+        const opts = await accountApi("/api/account/login/options", { method: "POST", body: "{}" });
+        const cred = await navigator.credentials.get({
+          publicKey: Object.assign({}, opts, { challenge: fromB64u(opts.challenge) }),
+        });
+        const r = cred.response;
+        const res = await accountApi("/api/account/login", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge: opts.challenge,
+            credential: {
+              id: toB64u(cred.rawId),
+              clientDataJSON: toB64u(r.clientDataJSON),
+              authenticatorData: toB64u(r.authenticatorData),
+              signature: toB64u(r.signature),
+              userHandle: r.userHandle ? toB64u(r.userHandle) : "",
+            },
+          }),
+        });
+        useAccount(res.token, res.account);
+        showToast(`Signed in as ${res.account.name}`);
+        resumeAccountRoom();
+      }
+
+      function resumeAccountRoom() {
+        if (session || !account || !account.room) return;
+        saveSession(account.room.code, account.room.token);
+        startPolling();
+      }
+
+      function formatDay(seconds) {
+        return new Date(seconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+      }
+
+      function renderAccount() {
+        const onHome = !$("homeView").classList.contains("hidden");
+        $("accountView").classList.toggle("hidden", !passkeysSupported || !onHome);
+        $("accountSignedOut").classList.toggle("hidden", !!account);
+        $("accountSignedIn").classList.toggle("hidden", !account);
+        if (!account) return;
+        $("accountNameLabel").textContent = account.name;
+        if (!$("createName").value) $("createName").value = account.name;
+        if (!$("joinName").value) $("joinName").value = account.name;
+        const days = account.saved_game_days || 30;
+        $("savedGamesNote").textContent = account.games.length
+          ? `Your finished rounds, each kept for ${days} days.`
+          : `Finished rounds save here by themselves and are kept for ${days} days.`;
+        const list = $("savedGamesList");
+        list.textContent = "";
+        account.games.forEach((game) => {
+          const row = document.createElement("div");
+          row.className = "history-item row";
+          row.style.justifyContent = "space-between";
+          const label = document.createElement("div");
+          label.style.fontSize = "0.88rem";
+          const who = game.partner ? `With ${game.partner}` : "A round";
+          label.textContent = `${who} · ${formatDay(game.saved_at)} · ${game.count} ${game.count === 1 ? "question" : "questions"}`;
+          const actions = document.createElement("div");
+          actions.className = "row";
+          const view = document.createElement("button");
+          view.type = "button";
+          view.className = "btn btn-secondary btn-sm";
+          view.textContent = "View";
+          view.addEventListener("click", () => openSavedGame(game.id));
+          const remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "btn btn-ghost btn-sm";
+          remove.textContent = "Delete";
+          remove.setAttribute("aria-label", `Delete saved game: ${label.textContent}`);
+          remove.addEventListener("click", () => deleteSavedGame(game.id));
+          actions.append(view, remove);
+          row.append(label, actions);
+          list.appendChild(row);
+        });
+      }
+
+      async function openSavedGame(id) {
+        showError("");
+        try {
+          const game = await accountApi(`/api/account/games/${encodeURIComponent(id)}`);
+          $("homeView").classList.add("hidden");
+          $("accountView").classList.add("hidden");
+          $("savedGameView").classList.remove("hidden");
+          $("savedGameTitle").textContent = game.partner ? `With ${game.partner}` : "Saved round";
+          $("savedGameSub").textContent = `Saved ${formatDay(game.saved_at)}. Erased ${account ? account.saved_game_days : 30} days after saving.`;
+          const partner = game.partner || "Partner";
+          $("savedGameList").innerHTML = game.items.map((item, i) => `
+            <div class="history-item ${item.favorite ? "favorited" : ""}">
+              <div class="meta-label">Question ${i + 1}${item.favorite ? " · ♥ Favorite" : ""}</div>
+              <div style="font-weight:700;margin:4px 0 8px;">${escapeHtml(item.text)}</div>
+              <div class="sub" style="margin:0 0 4px;"><strong>You:</strong> ${escapeHtml(item.my_answer)}</div>
+              <div class="sub" style="margin:0;"><strong>${escapeHtml(partner)}:</strong> ${escapeHtml(item.partner_answer)}</div>
+            </div>`).join("");
+          $("savedGameBackBtn").focus();
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function deleteSavedGame(id) {
+        if (!window.confirm("Delete this saved round? This can't be undone.")) return;
+        try {
+          account = await accountApi(`/api/account/games/${encodeURIComponent(id)}/delete`, {
+            method: "POST", body: "{}",
+          });
+          renderAccount();
+          showToast("Saved round deleted.");
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      function saveFinishedRound(s) {
+        if (!accountToken || s.status !== "recap" || !s.history.length) return;
+        const key = `${s.code}:${s.round}:${s.favorites_count}`; // Save again if favorites change
+        if (savedRounds.has(key)) return;
+        savedRounds.add(key);
+        accountApi("/api/account/games", {
+          method: "POST",
+          body: JSON.stringify({
+            code: s.code,
+            round: s.round,
+            me: s.players.me,
+            partner: s.players.partner || "",
+            items: s.history.map((h) => ({
+              text: h.text,
+              my_answer: h.my_answer || "",
+              partner_answer: h.partner_answer || "",
+              favorite: !!h.favorite,
+            })),
+          }),
+        }).then((res) => {
+          account = res.account;
+        }).catch(() => savedRounds.delete(key));
+      }
+
+      function recapSaveNote() {
+        return accountToken
+          ? "Saved to your account for 30 days. If your partner is signed in, it's saved to theirs too."
+          : "If your partner is signed in, this recap is saved to their account for 30 days.";
+      }
+
+      async function loadAccount() {
+        try { accountToken = localStorage.getItem(ACCOUNT_KEY); } catch (_) { accountToken = null; }
+        if (!accountToken) { renderAccount(); return; }
+        try {
+          account = await accountApi("/api/account");
+        } catch (_) {
+          account = null; // Offline or signed out: play as a guest
+        }
+        renderAccount();
+      }
+
+      $("signInBtn").addEventListener("click", async () => {
+        showError("");
+        try { await signIn(); } catch (err) { showError(passkeyErrorMessage(err)); }
+      });
+      $("showCreateAccountBtn").addEventListener("click", () => {
+        $("createAccountForm").classList.toggle("hidden");
+        if (!$("createAccountForm").classList.contains("hidden")) {
+          $("accountName").value = $("accountName").value || $("createName").value;
+          $("accountName").focus();
+        }
+      });
+      $("createAccountForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        showError("");
+        const name = $("accountName").value.trim();
+        if (!name) { showError("Type your name first."); return; }
+        try {
+          await createAccount(name);
+          $("createAccountForm").classList.add("hidden");
+        } catch (err) {
+          showError(passkeyErrorMessage(err));
+        }
+      });
+      $("signOutBtn").addEventListener("click", async () => {
+        await accountApi("/api/account/logout", { method: "POST", body: "{}" }).catch(() => {});
+        forgetAccount();
+        showToast("Signed out on this device.");
+      });
+      $("deleteAccountBtn").addEventListener("click", async () => {
+        if (!window.confirm("Delete your account and every saved round? This can't be undone.")) return;
+        try {
+          await accountApi("/api/account/delete", { method: "POST", body: "{}" });
+          forgetAccount();
+          showToast("Account deleted. You can also remove the passkey in your phone's password settings.");
+        } catch (err) {
+          showError(err.message);
+        }
+      });
+      $("savedGameBackBtn").addEventListener("click", () => renderHome());
 
       // ---- Sharing ----
       // Only links and questions are ever shared, never anyone's answers.
@@ -2779,6 +3798,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
           packs = [];
         }
         renderHomePacks();
+        await loadAccount();
 
         const params = new URLSearchParams(window.location.search);
         const urlRoom = (params.get("room") || "").trim().toUpperCase();
@@ -2791,6 +3811,8 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         } else if (saved && saved.code && saved.token) {
           session = saved;
           startPolling();
+        } else if (account && account.room) {
+          resumeAccountRoom(); // Pick up the game this account is playing on another device
         } else {
           renderHome();
         }

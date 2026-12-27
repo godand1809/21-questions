@@ -10,13 +10,19 @@
   "workers_dev": false,
   "preview_urls": false,
 
-  // One private storage object per room.
+  // One private storage object per room, plus one for all passkey accounts.
   "durable_objects": {
-    "bindings": [{ "name": "ROOMS", "class_name": "Room" }]
+    "bindings": [
+      { "name": "ROOMS", "class_name": "Room" },
+      { "name": "ACCOUNTS", "class_name": "Accounts" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["Room"] },
+    { "tag": "v2", "new_sqlite_classes": ["Accounts"] }
+  ],
 
-  // Each visitor may create or join at most 20 rooms a minute.
+  // Each visitor may create or join rooms, or start a sign-in, at most 20 times a minute.
   "ratelimits": [
     { "name": "JOIN_LIMITER", "namespace_id": "2101", "simple": { "limit": 20, "period": 60 } }
   ]
