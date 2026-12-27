@@ -1,4 +1,6 @@
+import base64
 import hashlib
+import html
 import json
 import os
 import re
@@ -620,6 +622,209 @@ MANIFEST_JSON = """{
   ]
 }"""
 
+# Link-preview picture (1200x630 PNG) shown when the game is shared on social apps.
+OG_PNG = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAABLAAAAJ2CAMAAAB4notuAAAAkFBMVEX17+nv6eTd19LYzNTSzMjVytDRxszJv8PB"
+    "uL27sba2rLKvp6mnoKH1ngumnqLynAvvmgvikgy7j0zTiQyWjpHHgQ2xeSCFfoKdbSKNXRCAVBB6VBBybG9hXF5k"
+    "UTdTTlFiRh5XOxJIQ0dFQEM+ODY8LyI2KRwsKCsrIRshHR4eGR4gGRQcGRwaFxkWExUUERSNlkBrAAAyeElEQVR4"
+    "2u2deVuyShxA0zK3tHzEyDd4yOVGmuL3/3ZXUPaZYUAr0XP+uLd8YRZkTrP8GO52AAA14Y5LAAAICwAAYQEAwgIA"
+    "QFgAAAgLABAWAADCAgBAWACAsAAAEBYAAMICAIQFAICwAAAQFgAgLAAAhAUAgLAAAGEBACAsAACEBQAICwAAYQEA"
+    "ICwAQFgAAAgLAABhAQDCAgBAWACAsAAAEBYAAMICAIQFAICwAAAQFgAgLAAAhAUAgLAAAGEBACAsAACEBQAICwAA"
+    "YQEAICwAQFgAAAgLAABhAQDCAgBAWAAACAsAEBYAAMICAEBYAICwAAAQFgAAwgIAhAUAgLAAAGEBACAsAACEBQAI"
+    "CwAAYQEAICwAQFgAAAgLAABhAQDCAgBAWAAACAsAEBYAAMICAEBYAICwAAAQFgAAwgIAhAUAgLAAABAWACAsAACE"
+    "BQCAsAAAYQEAICwAAIQFAAgLAABhAQDCAgBAWAAACAsAEBYAAMICAEBYAICwAAAQFgAAwgIAhAUAgLAAABAWACAs"
+    "AACEBQCAsAAAYQEAICwAAIQFAAgLAABhAQAgLABAWAAACAsAAGEBAMICAEBYAAAICwAQFgAAwgIAhAUAgLAAABAW"
+    "ACAsAACEBQCAsAAAYQEAICwAAIQFAAgLAABhAQAgLABAWAAACAsAAGEBAMICAEBYAAAICwAQFgAAwgIAQFgAgLAA"
+    "ABAWAADCAgCEBQCAsAAAEBYAICwAAIQFAAgLAABhAQAgLABAWAAACAsAAGEBAMICAEBYAAAICwAQ1u/yfg1wVwFc"
+    "u7Derw3uLYDrFNb7tcL9BXBlwnq/brjFAK5GWO+3AHcZwBUI6/124EYDqLewhA17fQ2gLIArE9aVukplLW42gHoK"
+    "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"
+)
+
 SW_JS = """self.addEventListener('install', (event) => {
   self.skipWaiting();
 });
@@ -640,6 +845,13 @@ def icon_svg():
 @app.route("/manifest.json")
 def manifest_json():
     return Response(MANIFEST_JSON, mimetype="application/manifest+json")
+
+
+@app.route("/og.png")
+def og_png():
+    response = Response(OG_PNG, mimetype="image/png")
+    response.headers["Cache-Control"] = "public, max-age=86400"
+    return response
 
 
 @app.route("/sw.js")
@@ -1003,6 +1215,17 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="21Q" />
   <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="description" content="A private getting-to-know-you game for two. Answer 21 questions, then reveal together." />
+  <meta property="og:type" content="website" />
+  <meta property="og:site_name" content="21 Questions" />
+  <meta property="og:title" content="21 Questions: get to know someone" />
+  <meta property="og:description" content="A private game for two. You both answer, then reveal together. Free, no app store needed." />
+  <meta property="og:url" content="__PUBLIC_URL__" />
+  <meta property="og:image" content="__PUBLIC_URL__og.png" />
+  <meta property="og:image:width" content="1200" />
+  <meta property="og:image:height" content="630" />
+  <meta property="og:image:alt" content="21 Questions: get to know someone, one honest answer at a time." />
+  <meta name="twitter:card" content="summary_large_image" />
   <link rel="manifest" href="/manifest.json" />
   <link rel="icon" type="image/svg+xml" href="/icon.svg" />
   <link rel="apple-touch-icon" href="/icon.svg" />
@@ -1499,6 +1722,50 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
     }
 
     .hint { font-size: 0.78rem; color: var(--muted); text-align: center; margin: 6px 0 0; }
+    .share-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.6);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+      padding: 12px;
+      padding-bottom: max(12px, env(safe-area-inset-bottom));
+      z-index: 40;
+    }
+    .share-sheet {
+      width: 100%;
+      max-width: 520px;
+      max-height: 90vh;
+      overflow-y: auto;
+    }
+    .share-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .share-app {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 48px;
+      padding: 6px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.86rem;
+      font-weight: 700;
+      text-align: center;
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .share-app:active { transform: scale(0.98); }
+    .share-app:focus-visible, .share-sheet .btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .share-app.priority { border-color: var(--accent); background: var(--accent-soft); }
+
     .hidden { display: none !important; }
     .print-only { display: none; }
 
@@ -1565,6 +1832,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         <button class="btn btn-primary" type="submit">Join Room</button>
       </form>
 
+      <button id="homeShareBtn" class="btn btn-ghost" style="margin-top:12px;" type="button">Tell a Friend About the Game</button>
       <p class="hint">Tip: Open Share → Add to Home Screen to install on iPhone or Android.</p>
     </section>
 
@@ -1596,7 +1864,10 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         <h2>Invite your match or friend</h2>
         <p class="sub">Share this code or tap Share above. The first question drops as soon as they join.</p>
         <div class="code-box" id="waitingCodeBox">------</div>
-        <button id="copyCodeBtn" class="btn btn-secondary" type="button">Copy Invite Link</button>
+        <div class="btn-row">
+          <button id="inviteBtn" class="btn btn-primary" type="button">Send Invite</button>
+          <button id="copyCodeBtn" class="btn btn-secondary" type="button">Copy Invite Link</button>
+        </div>
       </div>
 
       <!-- ACTIVE QUESTION CARD -->
@@ -1680,7 +1951,10 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
           <button id="restartBtn" class="btn btn-primary" type="button">Play Again</button>
           <button id="favFilterBtn" class="btn btn-secondary" type="button">Favorites Only</button>
         </div>
-        <button id="printBtn" class="btn btn-ghost" style="margin-bottom:14px;" type="button">Print / Save as PDF</button>
+        <div class="btn-row no-print" style="margin-bottom:14px;">
+          <button id="recapShareBtn" class="btn btn-secondary" type="button">Share the Game</button>
+          <button id="printBtn" class="btn btn-ghost" type="button">Print / Save as PDF</button>
+        </div>
         <div id="recapList" class="history-list"></div>
       </div>
 
@@ -1694,6 +1968,23 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       </div>
     </section>
   </main>
+
+  <!-- SHARE PANEL -->
+  <div id="sharePanel" class="share-overlay no-print hidden">
+    <div class="card share-sheet" role="dialog" aria-modal="true" aria-labelledby="shareTitle">
+      <div class="row" style="justify-content:space-between;margin-bottom:6px;">
+        <h2 id="shareTitle" style="margin:0;">Share</h2>
+        <button id="shareCloseBtn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <p class="sub" id="shareNote"></p>
+      <div id="shareGrid" class="share-grid"></div>
+      <div class="btn-row">
+        <button id="shareCopyBtn" class="btn btn-secondary" type="button">Copy Link</button>
+        <button id="shareMoreBtn" class="btn btn-secondary" type="button">More Apps</button>
+      </div>
+      <button id="storyBtn" class="btn btn-ghost" style="margin-top:8px;" type="button">Story Picture for Instagram or Snapchat</button>
+    </div>
+  </div>
 
   <div id="toast" class="toast hidden"></div>
 
@@ -2202,23 +2493,271 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
 
       $("printBtn").addEventListener("click", () => window.print());
 
-      async function shareRoom() {
-        if (!latestState) return;
-        const url = inviteUrl(latestState.code);
-        const text = `Join me for 21 Questions! Room code: ${latestState.code}`;
-        if (navigator.share) {
-          try { await navigator.share({ title: "21 Questions", text, url }); return; } catch (_) {}
-        }
+      // ---- Sharing ----
+      // Only links and questions are ever shared, never anyone's answers.
+      const STORY_QUESTIONS = __STORY_QUESTIONS_JSON__;
+      const enc = encodeURIComponent;
+      const SHARE_APPS = {
+        telegram: { label: "Telegram", priority: true, link: (u, t) => `https://t.me/share/url?url=${enc(u)}&text=${enc(t)}` },
+        whatsapp: { label: "WhatsApp", link: (u, t) => `https://wa.me/?text=${enc(`${t} ${u}`)}` },
+        signal: { label: "Signal", sheet: "Signal" },
+        instagram: { label: "Instagram", sheet: "Instagram" },
+        snapchat: { label: "Snapchat", link: (u) => `https://www.snapchat.com/share?link=${enc(u)}` },
+        x: { label: "X", link: (u, t) => `https://x.com/intent/tweet?text=${enc(t)}&url=${enc(u)}` },
+        facebook: { label: "Facebook", link: (u) => `https://www.facebook.com/sharer/sharer.php?u=${enc(u)}` },
+        threads: { label: "Threads", link: (u, t) => `https://www.threads.com/intent/post?text=${enc(t)}&url=${enc(u)}` },
+        bluesky: { label: "Bluesky", link: (u, t) => `https://bsky.app/intent/compose?text=${enc(`${t} ${u}`)}` },
+        reddit: { label: "Reddit", link: (u, t) => `https://www.reddit.com/submit?url=${enc(u)}&title=${enc(t)}` },
+        sms: { label: "Text", link: (u, t) => `sms:?&body=${enc(`${t} ${u}`)}` },
+        email: { label: "Email", link: (u, t) => `mailto:?subject=${enc("21 Questions")}&body=${enc(`${t}\n\n${u}`)}` },
+      };
+      // A room link lets one person in, so it only goes to private chats.
+      const INVITE_APPS = ["telegram", "whatsapp", "signal", "instagram", "snapchat", "sms", "email"];
+      const GAME_APPS = ["telegram", "whatsapp", "instagram", "snapchat", "x", "facebook",
+        "threads", "signal", "bluesky", "reddit", "sms", "email"];
+
+      let shareTarget = null; // { mode, url, text }
+      let shareOpener = null;
+
+      function gameUrl() {
+        return `${window.location.origin}/`;
+      }
+
+      async function copyLink(url, label) {
         try {
           await navigator.clipboard.writeText(url);
-          showToast("Invite link copied!");
+          showToast(label ? `Link copied. Paste it in ${label}.` : "Link copied!");
+          return true;
         } catch (_) {
-          showToast(`Share code: ${latestState.code}`);
+          showToast(latestState && shareTarget && shareTarget.mode === "invite"
+            ? `Share code: ${latestState.code}` : url);
+          return false;
         }
       }
 
-      $("shareBtn").addEventListener("click", shareRoom);
-      $("copyCodeBtn").addEventListener("click", shareRoom);
+      async function shareWithSheet(label) {
+        if (!shareTarget) return;
+        const { url, text } = shareTarget;
+        if (navigator.share) {
+          try {
+            await navigator.share({ title: "21 Questions", text, url });
+            return;
+          } catch (err) {
+            if (err && err.name === "AbortError") return; // They closed the share menu
+          }
+        }
+        await copyLink(url, label);
+      }
+
+      function renderShareGrid(ids) {
+        const grid = $("shareGrid");
+        grid.textContent = "";
+        ids.forEach((id) => {
+          const app = SHARE_APPS[id];
+          let el;
+          if (app.link) {
+            el = document.createElement("a");
+            const href = app.link(shareTarget.url, shareTarget.text);
+            el.href = href;
+            if (href.startsWith("https:")) {
+              el.target = "_blank";
+              el.rel = "noopener noreferrer";
+            }
+          } else {
+            el = document.createElement("button");
+            el.type = "button";
+            el.addEventListener("click", () => {
+              if (id === "instagram" && shareTarget.mode === "game") {
+                shareStoryPicture();
+              } else {
+                shareWithSheet(app.sheet);
+              }
+            });
+          }
+          el.className = app.priority ? "share-app priority" : "share-app";
+          el.textContent = app.label;
+          grid.appendChild(el);
+        });
+      }
+
+      function openShare(mode) {
+        if (mode === "invite" && !latestState) return;
+        shareTarget = mode === "invite"
+          ? {
+            mode,
+            url: inviteUrl(latestState.code),
+            text: `Join me for 21 Questions! Room code: ${latestState.code}`,
+          }
+          : {
+            mode,
+            url: gameUrl(),
+            text: "Try 21 Questions, a private getting-to-know-you game for two.",
+          };
+        $("shareTitle").textContent = mode === "invite" ? "Send your invite" : "Share the game";
+        $("shareNote").textContent = mode === "invite"
+          ? "This link opens your private room, and only one person can join. Send it in a private chat, not a public post."
+          : "This shares a link to the game. Your answers are never shared.";
+        renderShareGrid(mode === "invite" ? INVITE_APPS : GAME_APPS);
+        $("storyBtn").classList.toggle("hidden", mode !== "game");
+        shareOpener = document.activeElement;
+        $("sharePanel").classList.remove("hidden");
+        $("shareCloseBtn").focus();
+      }
+
+      function closeShare() {
+        if ($("sharePanel").classList.contains("hidden")) return;
+        $("sharePanel").classList.add("hidden");
+        if (shareOpener && typeof shareOpener.focus === "function") shareOpener.focus();
+        shareOpener = null;
+      }
+
+      function storyQuestion() {
+        const answered = (latestState && latestState.history) || [];
+        const curated = answered.filter((h) => !h.is_custom); // Typed-in questions stay private
+        const pick = curated.find((h) => h.favorite) || curated[curated.length - 1];
+        if (pick) return pick.text;
+        return STORY_QUESTIONS[Math.floor(Math.random() * STORY_QUESTIONS.length)] || "";
+      }
+
+      function wrapLines(ctx, text, maxWidth) {
+        const words = String(text).split(/\s+/).filter(Boolean);
+        const lines = [];
+        let line = "";
+        words.forEach((word) => {
+          const test = line ? `${line} ${word}` : word;
+          if (ctx.measureText(test).width > maxWidth && line) {
+            lines.push(line);
+            line = word;
+          } else {
+            line = test;
+          }
+        });
+        if (line) lines.push(line);
+        return lines;
+      }
+
+      function roundRect(ctx, x, y, w, h, r) {
+        ctx.beginPath();
+        ctx.moveTo(x + r, y);
+        ctx.arcTo(x + w, y, x + w, y + h, r);
+        ctx.arcTo(x + w, y + h, x, y + h, r);
+        ctx.arcTo(x, y + h, x, y, r);
+        ctx.arcTo(x, y, x + w, y, r);
+        ctx.closePath();
+      }
+
+      function drawStoryPicture() {
+        const W = 1080;
+        const H = 1920;
+        const canvas = document.createElement("canvas");
+        canvas.width = W;
+        canvas.height = H;
+        const ctx = canvas.getContext("2d");
+        const font = "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+
+        const bg = ctx.createLinearGradient(0, 0, 0, H);
+        bg.addColorStop(0, "#1e191e");
+        bg.addColorStop(1, "#141114");
+        ctx.fillStyle = bg;
+        ctx.fillRect(0, 0, W, H);
+
+        // Badge
+        roundRect(ctx, W / 2 - 150, 230, 300, 300, 70);
+        ctx.fillStyle = "#292229";
+        ctx.fill();
+        ctx.lineWidth = 8;
+        ctx.strokeStyle = "rgba(245, 158, 11, 0.5)";
+        ctx.stroke();
+        ctx.fillStyle = "#f59e0b";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.font = `800 150px ${font}`;
+        ctx.fillText("21", W / 2, 385);
+
+        ctx.fillStyle = "#f5efe9";
+        ctx.font = `800 92px ${font}`;
+        ctx.fillText("21 Questions", W / 2, 660);
+        ctx.fillStyle = "#b5a7b2";
+        ctx.font = `500 46px ${font}`;
+        ctx.fillText("Get to know someone,", W / 2, 750);
+        ctx.fillText("one honest answer at a time.", W / 2, 812);
+
+        // Question card
+        ctx.font = `700 60px ${font}`;
+        const lines = wrapLines(ctx, storyQuestion(), 820).slice(0, 7);
+        const lineH = 78;
+        const cardH = 170 + lines.length * lineH;
+        const cardY = 930;
+        roundRect(ctx, 90, cardY, W - 180, cardH, 48);
+        ctx.fillStyle = "#292229";
+        ctx.fill();
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#3d333d";
+        ctx.stroke();
+        ctx.fillStyle = "#f59e0b";
+        ctx.font = `700 38px ${font}`;
+        ctx.fillText("ASK ME THIS", W / 2, cardY + 80);
+        ctx.fillStyle = "#f5efe9";
+        ctx.font = `700 60px ${font}`;
+        lines.forEach((ln, i) => ctx.fillText(ln, W / 2, cardY + 160 + i * lineH));
+
+        ctx.fillStyle = "#b5a7b2";
+        ctx.font = `500 44px ${font}`;
+        ctx.fillText("Play free at", W / 2, H - 260);
+        ctx.fillStyle = "#f59e0b";
+        ctx.font = `800 56px ${font}`;
+        ctx.fillText(window.location.host, W / 2, H - 190);
+        return canvas;
+      }
+
+      async function shareStoryPicture() {
+        const canvas = drawStoryPicture();
+        const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/png"));
+        if (!blob) {
+          showToast("Couldn't make the picture on this device.");
+          return;
+        }
+        const file = new File([blob], "21-questions-story.png", { type: "image/png" });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+          try {
+            await navigator.share({ files: [file], title: "21 Questions" });
+            return;
+          } catch (err) {
+            if (err && err.name === "AbortError") return;
+          }
+        }
+        // No share menu for pictures here: save it so they can post it from the app.
+        const link = document.createElement("a");
+        link.href = URL.createObjectURL(blob);
+        link.download = file.name;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+        showToast("Picture saved. Add it to your Instagram or Snapchat story.");
+      }
+
+      $("shareBtn").addEventListener("click", () => {
+        openShare(latestState && !latestState.players.partner ? "invite" : "game");
+      });
+      $("inviteBtn").addEventListener("click", () => openShare("invite"));
+      $("copyCodeBtn").addEventListener("click", () => {
+        if (!latestState) return;
+        shareTarget = { mode: "invite", url: inviteUrl(latestState.code), text: "" };
+        copyLink(shareTarget.url);
+      });
+      $("homeShareBtn").addEventListener("click", () => openShare("game"));
+      $("recapShareBtn").addEventListener("click", () => openShare("game"));
+      $("shareCloseBtn").addEventListener("click", closeShare);
+      $("shareCopyBtn").addEventListener("click", () => shareTarget && copyLink(shareTarget.url));
+      $("shareMoreBtn").addEventListener("click", () => shareWithSheet());
+      $("storyBtn").addEventListener("click", shareStoryPicture);
+      $("sharePanel").addEventListener("click", (event) => {
+        if (event.target === $("sharePanel")) closeShare();
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key === "Escape") closeShare();
+      });
 
       $("leaveBtn").addEventListener("click", () => {
         stopPolling();
@@ -2262,7 +2801,9 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
   </script>
 </body>
 </html>
-""".replace("__REACTIONS_JSON__", json.dumps(REACTIONS))
+""".replace("__REACTIONS_JSON__", json.dumps(REACTIONS)).replace(
+    "__STORY_QUESTIONS_JSON__", json.dumps(PACK_MAP["icebreakers"]["questions"][:10])
+)
 
 # The script is served as its own file (/app.js) so the page's security policy can
 # forbid inline scripts: any injected <script> tag would then be refused by the browser.
@@ -2271,9 +2812,16 @@ APP_JS, _page_tail = _page_rest.split("  </script>\n", 1)
 INDEX_HTML = _page_head + '  <script src="/app.js"></script>\n' + _page_tail
 
 
+def _public_url():
+    """The game's own address, for link previews. Q21_PUBLIC_URL wins if set."""
+    url = os.environ.get("Q21_PUBLIC_URL", "").strip() or request.url_root
+    return url if url.endswith("/") else url + "/"
+
+
 @app.route("/")
 def index():
-    return Response(INDEX_HTML, mimetype="text/html; charset=utf-8")
+    page = INDEX_HTML.replace("__PUBLIC_URL__", html.escape(_public_url(), quote=True))
+    return Response(page, mimetype="text/html; charset=utf-8")
 
 
 @app.route("/app.js")
