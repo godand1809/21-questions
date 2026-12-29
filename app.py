@@ -1271,6 +1271,14 @@ MAX_SAVED_GAMES = 50
 MAX_SESSIONS_PER_ACCOUNT = 10
 MAX_PASSKEYS_PER_ACCOUNT = 10
 SESSION_TOUCH_SECONDS = 60 * 60  # How often "last used" is updated
+# Email recovery: a link that only lets someone make a new passkey, never signs in.
+RECOVER_LINK_MINUTES = 15
+VERIFY_LINK_HOURS = 24
+MAX_MAILS_PER_ADDRESS_PER_HOUR = 3
+MAX_MAILS_PER_DAY = 90  # Resend's free plan sends 100 a day
+MAX_RECOVER_ASKS_PER_HOUR = 10  # Per address, whether or not it has an account
+MAX_EMAIL_LEN = 254
+RESEND_URL = "https://api.resend.com/emails"
 MAX_LIVE_CHALLENGES = 1000
 CHALLENGE_SECONDS = 5 * 60
 MAX_SAVED_GAME_BYTES = 64 * 1024
@@ -1296,6 +1304,19 @@ ACCOUNT_SCHEMA = [
     "expires_at REAL NOT NULL, UNIQUE (account_id, game_key))",
     "CREATE INDEX IF NOT EXISTS saved_games_account ON saved_games (account_id, saved_at)",
     "CREATE INDEX IF NOT EXISTS saved_games_expiry ON saved_games (expires_at)",
+    # One-time email links (confirm an address, or recover an account). Only hashes are kept.
+    "CREATE TABLE IF NOT EXISTS email_tokens (token_hash TEXT PRIMARY KEY, kind TEXT NOT NULL, "
+    "account_id TEXT NOT NULL, email TEXT NOT NULL, expires_at REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS email_tokens_account ON email_tokens (account_id)",
+    # Mail waiting to be sent; each row is erased as it is handed to the mail service.
+    "CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, account_id TEXT NOT NULL, "
+    "to_addr TEXT NOT NULL, subject TEXT NOT NULL, body TEXT NOT NULL, created_at REAL NOT NULL)",
+    # When mail went out, keyed by a hash of the address, for the sending limits. Kept a day.
+    "CREATE TABLE IF NOT EXISTS mail_log (address_hash TEXT NOT NULL, ts REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS mail_log_address ON mail_log (address_hash, ts)",
+    # Every recovery request, with or without an account, by a hash of the address. Kept a day.
+    "CREATE TABLE IF NOT EXISTS recover_asks (address_hash TEXT NOT NULL, ts REAL NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS recover_asks_address ON recover_asks (address_hash, ts)",
 ]
 
 # Columns added after the first launch. Live databases already have the tables above,
@@ -1306,7 +1327,11 @@ ACCOUNT_COLUMNS = [
     ("sessions", "passkey_id", "TEXT NOT NULL DEFAULT ''"),  # The passkey that started it
     ("passkeys", "label", "TEXT NOT NULL DEFAULT ''"),  # The device it was made on
     ("passkeys", "last_used_at", "REAL NOT NULL DEFAULT 0"),
+    ("accounts", "email", "TEXT NOT NULL DEFAULT ''"),  # Confirmed recovery address
+    ("accounts", "email_pending", "TEXT NOT NULL DEFAULT ''"),  # Waiting for its confirm link
 ]
+# Indexes on the added columns, made once the columns exist.
+ACCOUNT_INDEXES = ["CREATE INDEX IF NOT EXISTS accounts_email ON accounts (email)"]
 
 
 def ensure_account_columns(q):
@@ -1323,6 +1348,8 @@ def ensure_account_columns(q):
         except Exception as exc:  # noqa: BLE001
             if "duplicate column" not in str(exc).lower():
                 raise
+    for statement in ACCOUNT_INDEXES:
+        q(statement)
 
 
 def delete_expired_account_data(q, now):
@@ -1330,6 +1357,10 @@ def delete_expired_account_data(q, now):
     q("DELETE FROM challenges WHERE expires_at < ?", now)
     q("DELETE FROM sessions WHERE expires_at < ?", now)
     q("DELETE FROM saved_games WHERE expires_at < ?", now)
+    q("DELETE FROM email_tokens WHERE expires_at < ?", now)
+    q("DELETE FROM mail_log WHERE ts < ?", now - 86400)
+    q("DELETE FROM recover_asks WHERE ts < ?", now - 86400)
+    q("DELETE FROM outbox WHERE created_at < ?", now - 86400)  # Never sent: give up
 
 
 # Unknown passkeys and failed checks get the same answer, so it can't be used to
@@ -1688,8 +1719,8 @@ def _signed_in_account(q):
         return None
     now = time.time()
     rows = q(
-        "SELECT a.id, a.name, a.created_at, a.room_code, a.room_token, a.room_until, "
-        "s.token_hash, s.last_used_at FROM sessions s JOIN accounts a ON a.id = s.account_id "
+        "SELECT a.id, a.name, a.created_at, a.room_code, a.room_token, a.room_until, a.email, "
+        "a.email_pending, s.token_hash, s.last_used_at FROM sessions s JOIN accounts a ON a.id = s.account_id "
         "WHERE s.token_hash = ? AND s.expires_at >= ?",
         _hash_token(token), now,
     )
@@ -1749,6 +1780,9 @@ def _account_out(q, account, current_hash=None):
             )
         ],
         "max_passkeys": MAX_PASSKEYS_PER_ACCOUNT,
+        "email": account.get("email") or "",
+        "email_pending": account.get("email_pending") or "",
+        "email_recovery": _mail_ready(),
     }
 
 
@@ -1932,7 +1966,7 @@ def account_delete():
         account = _signed_in_account(q)
         if not account:
             return _not_signed_in()
-        for table in ("saved_games", "sessions", "passkeys"):
+        for table in ("saved_games", "sessions", "passkeys", "email_tokens", "outbox"):
             q(f"DELETE FROM {table} WHERE account_id = ?", account["id"])
         q("DELETE FROM accounts WHERE id = ?", account["id"])
     return jsonify({"ok": True})
@@ -2075,6 +2109,330 @@ def session_revoke_all():
             return jsonify({"ok": True, "signed_out": False, "account": _account_out(q, account)})
         q("DELETE FROM sessions WHERE account_id = ?", account["id"])
     return jsonify({"ok": True, "signed_out": True})
+
+
+# ---- Email recovery ----
+# A player can add an email address to their account. If they lose every passkey, they
+# ask for a link, which only lets them make a new passkey (checked with Face ID, a
+# fingerprint or the device PIN). The link never signs anyone in by itself, works once,
+# and ends after 15 minutes. Mail goes out through Resend after the reply is sent, and
+# the reply is the same whether or not the address has an account.
+RECOVER_SENT = (
+    "If that email is on a 21 Questions account, a link is on its way. "
+    f"It works once, for {RECOVER_LINK_MINUTES} minutes."
+)
+_EMAIL_RE = re.compile(r"[^@\s]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+")
+
+
+def _mail_config():
+    """Where mail goes: Cloudflare passes its secret in; the server version reads settings."""
+    cfg = request.environ.get("q21.mail") if has_request_context() else None
+    if cfg is None:
+        cfg = {
+            "key": os.environ.get("RESEND_API_KEY", ""),
+            "from": os.environ.get("Q21_MAIL_FROM", ""),
+            "url": os.environ.get("Q21_MAIL_URL", "") or RESEND_URL,
+        }
+    return cfg
+
+
+def _mail_ready():
+    cfg = _mail_config()
+    return bool(cfg.get("key") and cfg.get("from"))
+
+
+def _clean_email(value):
+    email = str(value or "").strip().lower()
+    if len(email) > MAX_EMAIL_LEN or not _EMAIL_RE.fullmatch(email):
+        return ""
+    return email
+
+
+def _queue_mail(q, account_id, to_addr, subject, body, per_address_limit=True):
+    """Queue one mail if the sending limits allow it. Returns True if queued.
+
+    The notice after a recovery skips the per-address limit (it can't be asked for, only
+    caused by using a link), but still counts toward the daily total.
+    """
+    now = time.time()
+    address_hash = hashlib.sha256(f"mail:{to_addr}".encode()).hexdigest()
+    recent = q(
+        "SELECT COUNT(*) AS n FROM mail_log WHERE address_hash = ? AND ts >= ?",
+        address_hash, now - 3600,
+    )[0]["n"]
+    today = q("SELECT COUNT(*) AS n FROM mail_log WHERE ts >= ?", now - 86400)[0]["n"]
+    if (per_address_limit and int(recent) >= MAX_MAILS_PER_ADDRESS_PER_HOUR) or int(today) >= MAX_MAILS_PER_DAY:
+        return False
+    q("INSERT INTO mail_log (address_hash, ts) VALUES (?, ?)", address_hash, now)
+    q(
+        "INSERT INTO outbox (id, account_id, to_addr, subject, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        secrets.token_hex(12), account_id, to_addr, subject, body, now,
+    )
+    return True
+
+
+def _new_email_token(q, kind, account_id, email, seconds):
+    token = secrets.token_urlsafe(32)
+    q(
+        "INSERT INTO email_tokens (token_hash, kind, account_id, email, expires_at) VALUES (?, ?, ?, ?, ?)",
+        _hash_token(token), kind, account_id, email, time.time() + seconds,
+    )
+    return token
+
+
+def _find_email_token(q, token, kind):
+    token = str(token or "")[:128]
+    if not token:
+        return None
+    rows = q(
+        "SELECT token_hash, account_id, email, expires_at FROM email_tokens "
+        "WHERE token_hash = ? AND kind = ?",
+        _hash_token(token), kind,
+    )
+    if not rows or float(rows[0]["expires_at"]) < time.time():
+        return None
+    return rows[0]
+
+
+def take_outbox(q, limit=20):
+    """Hand over mail waiting to be sent, erasing it as it goes (each mail is tried once)."""
+    rows = q("SELECT id, to_addr, subject, body FROM outbox ORDER BY created_at LIMIT ?", limit)
+    for row in rows:
+        q("DELETE FROM outbox WHERE id = ?", row["id"])
+    return rows
+
+
+def resend_payload(cfg, row):
+    """The request to Resend for one queued mail: (url, headers, json body)."""
+    headers = {"Authorization": f"Bearer {cfg['key']}", "Content-Type": "application/json"}
+    body = {"from": cfg["from"], "to": [row["to_addr"]], "subject": row["subject"], "text": row["body"]}
+    return cfg.get("url") or RESEND_URL, headers, json.dumps(body)
+
+
+def _send_outbox_now(cfg):
+    """Server version: send queued mail from a background thread, after the reply."""
+    import urllib.request
+
+    with default_store.account_tx() as q:
+        rows = take_outbox(q)
+    for row in rows:
+        url, headers, body = resend_payload(cfg, row)
+        try:
+            req = urllib.request.Request(url, data=body.encode(), headers=headers, method="POST")
+            urllib.request.urlopen(req, timeout=15).close()
+        except Exception:  # noqa: BLE001 - never log the address or the link
+            app.logger.warning("A recovery email couldn't be sent.")
+
+
+def _mail_soon():
+    """Send queued mail once this reply is out. Called on both paths, so timing matches."""
+    flag = request.environ.get("q21.mail_flag")
+    if flag is not None:
+        flag["pending"] = True  # Cloudflare sends from the accounts object's alarm
+        return
+    if request.environ.get("q21.account_tx"):
+        return
+    cfg = _mail_config()
+    if cfg.get("key") and cfg.get("from"):
+        threading.Thread(target=_send_outbox_now, args=(cfg,), daemon=True).start()
+
+
+def _site_link(param, token):
+    return f"{_public_url()}?{param}={token}"
+
+
+def _mail_off():
+    return jsonify({"error": "Email recovery isn't switched on yet."}), 503
+
+
+@app.route("/api/account/recovery-status", methods=["GET"])
+def recovery_status():
+    return jsonify({"email": _mail_ready()})
+
+
+@app.route("/api/account/email", methods=["POST"])
+def account_set_email():
+    """Add or change the recovery email. It counts only once the confirm link is used."""
+    if not _mail_ready():
+        return _mail_off()
+    email = _clean_email(_json_body().get("email"))
+    if not email:
+        return jsonify({"error": "That doesn't look like an email address."}), 400
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        if email == account.get("email"):
+            return jsonify({"account": _account_out(q, account)})
+        q("DELETE FROM email_tokens WHERE account_id = ? AND kind = 'verify'", account["id"])
+        token = _new_email_token(q, "verify", account["id"], email, VERIFY_LINK_HOURS * 3600)
+        queued = _queue_mail(
+            q, account["id"], email, "Confirm your 21 Questions recovery email",
+            f"Hi {account['name']},\n\n"
+            "Open this link to use this address for getting back into your 21 Questions account "
+            f"if you ever lose your passkeys:\n\n{_site_link('verify_email', token)}\n\n"
+            f"The link works once, for {VERIFY_LINK_HOURS} hours. If you didn't ask for this, "
+            "you can ignore this email and nothing changes.\n",
+        )
+        if not queued:
+            return jsonify({"error": "Too many emails to that address. Try again in an hour."}), 429
+        q("UPDATE accounts SET email_pending = ? WHERE id = ?", email, account["id"])
+        account = dict(account, email_pending=email)
+        out = _account_out(q, account)
+    _mail_soon()
+    return jsonify({"account": out})
+
+
+@app.route("/api/account/email/verify", methods=["POST"])
+def account_verify_email():
+    """Confirm an address from its link. Works on any device and signs no one in."""
+    with _account_tx() as q:
+        row = _find_email_token(q, _json_body().get("token"), "verify")
+        if row:
+            q("DELETE FROM email_tokens WHERE token_hash = ?", row["token_hash"])
+            changed = q(
+                "SELECT 1 AS x FROM accounts WHERE id = ? AND email_pending = ?",
+                row["account_id"], row["email"],
+            )
+            if changed:
+                q(
+                    "UPDATE accounts SET email = ?, email_pending = '' WHERE id = ?",
+                    row["email"], row["account_id"],
+                )
+                return jsonify({"ok": True})
+    return jsonify({"error": "That link has expired or was already used."}), 400
+
+
+@app.route("/api/account/email/remove", methods=["POST"])
+def account_remove_email():
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        q("UPDATE accounts SET email = '', email_pending = '' WHERE id = ?", account["id"])
+        q("DELETE FROM email_tokens WHERE account_id = ?", account["id"])
+        return jsonify({"account": _account_out(q, dict(account, email="", email_pending=""))})
+
+
+@app.route("/api/account/recover", methods=["POST"])
+def account_recover_request():
+    """Mail a recovery link. The reply never says whether the address has an account."""
+    if not _visitor_allowed():
+        return _too_many_tries()
+    if not _mail_ready():
+        return _mail_off()
+    email = _clean_email(_json_body().get("email"))
+    if not email:
+        return jsonify({"error": "That doesn't look like an email address."}), 400
+    with _account_tx() as q:
+        # Every request writes and counts the same way, with or without an account, so
+        # neither the reply nor its timing says which (a write is the slow part).
+        now = time.time()
+        address_hash = hashlib.sha256(f"ask:{email}".encode()).hexdigest()
+        q("INSERT INTO recover_asks (address_hash, ts) VALUES (?, ?)", address_hash, now)
+        asks = q(
+            "SELECT COUNT(*) AS n FROM recover_asks WHERE address_hash = ? AND ts >= ?",
+            address_hash, now - 3600,
+        )[0]["n"]
+        accounts = q("SELECT id, name FROM accounts WHERE email = ? LIMIT 3", email)
+        if int(asks) > MAX_RECOVER_ASKS_PER_HOUR:
+            accounts = []
+        for account in accounts:
+            token = _new_email_token(q, "recover", account["id"], email, RECOVER_LINK_MINUTES * 60)
+            _queue_mail(
+                q, account["id"], email, "Your 21 Questions recovery link",
+                f"Hi {account['name']},\n\n"
+                "Someone asked for a link to make a new passkey for your 21 Questions account.\n\n"
+                f"Open this link on the device you want to use, within {RECOVER_LINK_MINUTES} minutes:\n\n"
+                f"{_site_link('recover', token)}\n\n"
+                "The link doesn't sign you in by itself. Your device asks for Face ID, a fingerprint "
+                "or its PIN to make the new passkey.\n\n"
+                "If you didn't ask for this, ignore this email. Nothing changes unless the link is used.\n",
+            )
+    _mail_soon()
+    return jsonify({"ok": True, "message": RECOVER_SENT})
+
+
+@app.route("/api/account/recover/options", methods=["POST"])
+def account_recover_options():
+    """Start making a new passkey from a recovery link. Spends nothing yet."""
+    if not _visitor_allowed():
+        return _too_many_tries()
+    with _account_tx() as q:
+        row = _find_email_token(q, _json_body().get("token"), "recover")
+        accounts = q("SELECT id, name FROM accounts WHERE id = ?", row["account_id"]) if row else []
+        if not accounts:
+            return jsonify({"error": "That link has expired or was already used. Ask for a new one."}), 400
+        account = accounts[0]
+        have = q("SELECT id FROM passkeys WHERE account_id = ?", account["id"])
+        if len(have) >= MAX_PASSKEYS_PER_ACCOUNT:
+            return jsonify({"error": f"This account already has {MAX_PASSKEYS_PER_ACCOUNT} passkeys, the most allowed."}), 400
+        # The challenge remembers which link it came from, so finishing can spend the link.
+        challenge = _new_challenge(q, "recover", account["id"], row["token_hash"])
+    if not challenge:
+        return jsonify({"error": "Sign-in is busy right now. Try again in a few minutes."}), 503
+    _, rp_id = _relying_party()
+    return jsonify(
+        {
+            "challenge": challenge,
+            "rp": {"name": "21 Questions", "id": rp_id},
+            "user": {"id": account["id"], "name": account["name"], "displayName": account["name"]},
+            "pubKeyCredParams": [
+                {"type": "public-key", "alg": ALG_ES256},
+                {"type": "public-key", "alg": ALG_RS256},
+            ],
+            "excludeCredentials": [{"type": "public-key", "id": r["id"]} for r in have],
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": True,
+                "userVerification": "required",
+            },
+            "attestation": "none",
+            "timeout": 120000,
+        }
+    )
+
+
+@app.route("/api/account/recover/finish", methods=["POST"])
+def account_recover_finish():
+    """Save the new passkey and spend the link. Makes no sign-in: the player signs in next."""
+    data = _json_body()
+    cred = data.get("credential") if isinstance(data.get("credential"), dict) else {}
+    try:
+        challenge = str(data.get("challenge", ""))[:64]
+        b64url_decode(cred.get("clientDataJSON"))
+        b64url_decode(cred.get("attestationObject"), 8192)
+        pending = _take_challenge(challenge, "recover")
+        with _account_tx() as q:
+            link = q(
+                "SELECT account_id, email FROM email_tokens WHERE token_hash = ? AND kind = 'recover' "
+                "AND expires_at >= ?",
+                pending["name"], time.time(),
+            )
+            if not link or link[0]["account_id"] != pending["account_id"]:
+                raise PasskeyError("That link has expired or was already used. Ask for a new one.")
+            passkey_id, key, sign_count = _read_new_passkey(cred, challenge)
+            if q("SELECT 1 AS x FROM passkeys WHERE id = ?", passkey_id):
+                raise PasskeyError("That passkey is already saved. Tap Sign In instead.")
+            account_id = pending["account_id"]
+            # Every recovery link for this account is spent, not just this one.
+            q("DELETE FROM email_tokens WHERE account_id = ? AND kind = 'recover'", account_id)
+            _save_passkey(q, passkey_id, account_id, key, sign_count, time.time())
+            account = q("SELECT name, email FROM accounts WHERE id = ?", account_id)
+            if account and account[0]["email"]:
+                _queue_mail(
+                    q, account_id, account[0]["email"], "A new passkey was added to your account",
+                    f"Hi {account[0]['name']},\n\n"
+                    "A new passkey was just added to your 21 Questions account with an email "
+                    "recovery link.\n\nIf this was you, you're all set. If it wasn't, sign in with "
+                    "one of your passkeys and remove the new one under Getting back in, then "
+                    "tap Sign Out Everywhere Else.\n",
+                    per_address_limit=False,
+                )
+    except PasskeyError as exc:
+        return jsonify({"error": str(exc)}), 400
+    _mail_soon()
+    return jsonify({"ok": True})
 
 
 @app.route("/api/account/room", methods=["POST"])
@@ -2825,6 +3183,16 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       <p class="hint">Tip: Open Share → Add to Home Screen to install on iPhone or Android.</p>
     </section>
 
+    <!-- RECOVERY LINK: make a new passkey -->
+    <section id="recoverView" class="card hidden">
+      <h2>Make a new passkey</h2>
+      <p class="sub">This link lets you make a new passkey for your account on this device. Your device will ask for Face ID, a fingerprint or its PIN. Then you sign in with the new passkey.</p>
+      <div class="btn-row">
+        <button id="recoverMakeBtn" class="btn btn-primary" type="button">Make My New Passkey</button>
+        <button id="recoverCancelBtn" class="btn btn-ghost" type="button">Not Now</button>
+      </div>
+    </section>
+
     <!-- OPTIONAL ACCOUNT (passkeys) -->
     <section id="accountView" class="card hidden">
       <div id="accountSignedOut">
@@ -2838,6 +3206,13 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
           <label for="accountName">Your name</label>
           <input id="accountName" type="text" maxlength="24" placeholder="e.g. Alex" autocomplete="nickname" />
           <button class="btn btn-primary" type="submit">Make My Passkey</button>
+        </form>
+        <button id="showRecoverBtn" class="btn btn-ghost btn-sm hidden" style="margin-top:10px;" type="button">Lost your passkey?</button>
+        <form id="recoverForm" class="hidden" style="margin-top:12px;">
+          <label for="recoverEmail">The recovery email on your account</label>
+          <input id="recoverEmail" type="email" maxlength="254" placeholder="you@example.com" autocomplete="email" />
+          <button class="btn btn-primary" type="submit">Email Me a Link</button>
+          <p class="hint">The link lets you make a new passkey. It works once, for 15 minutes. Only an email you confirmed on your account gets one.</p>
         </form>
       </div>
       <div id="accountSignedIn" class="hidden">
@@ -2853,6 +3228,16 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         <div id="passkeysList" class="history-list"></div>
         <button id="addPasskeyBtn" class="btn btn-secondary" style="margin-top:8px;" type="button">Add a Passkey</button>
         <p class="hint">To add one on a computer or another phone, sign in there first (your browser can use this phone's passkey with a QR code), then tap Add a Passkey there. A security key works too.</p>
+        <div id="emailRecoveryBox" class="hidden" style="margin-top:12px;">
+          <p class="sub" id="emailStatus" style="margin:0 0 6px;"></p>
+          <form id="emailForm">
+            <label for="recoveryEmail">Recovery email</label>
+            <input id="recoveryEmail" type="email" maxlength="254" placeholder="you@example.com" autocomplete="email" />
+            <button id="emailSaveBtn" class="btn btn-secondary" type="submit">Save Email</button>
+          </form>
+          <button id="emailRemoveBtn" class="btn btn-ghost btn-sm hidden" style="margin-top:8px;" type="button">Remove Email</button>
+          <p class="hint">Used only to send you a link for making a new passkey if you lose them all. The link never signs you in by itself. Emails go out through our email service, Resend.</p>
+        </div>
 
         <h3 style="margin:18px 0 4px;">Signed-in devices</h3>
         <div id="sessionsList" class="history-list"></div>
@@ -3708,6 +4093,79 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
           slist.appendChild(listRow(text, "Sign Out", `Sign out: ${text}`, () => revokeSession(sn.id)));
         });
         $("signOutOthersBtn").classList.toggle("hidden", sessions.length < 2);
+        $("emailRecoveryBox").classList.toggle("hidden", !account.email_recovery);
+        let status = "Add an email so you can get back in if you lose every passkey.";
+        if (account.email && account.email_pending) {
+          status = `Recovery email: ${account.email}. Check ${account.email_pending} for a link to confirm the new one.`;
+        } else if (account.email) {
+          status = `Recovery email: ${account.email} (confirmed).`;
+        } else if (account.email_pending) {
+          status = `Check ${account.email_pending} for a link to confirm it. It counts once you open the link.`;
+        }
+        $("emailStatus").textContent = status;
+        $("emailSaveBtn").textContent = account.email ? "Change Email" : "Save Email";
+        $("emailRemoveBtn").classList.toggle("hidden", !account.email && !account.email_pending);
+      }
+
+      let recoverToken = null;
+      async function loadRecoveryStatus() {
+        try {
+          const res = await accountApi("/api/account/recovery-status");
+          $("showRecoverBtn").classList.toggle("hidden", !res.email);
+        } catch (_) {
+          $("showRecoverBtn").classList.add("hidden");
+        }
+      }
+
+      async function makeRecoveredPasskey() {
+        const opts = await accountApi("/api/account/recover/options", {
+          method: "POST", body: JSON.stringify({ token: recoverToken }),
+        });
+        const publicKey = Object.assign({}, opts, {
+          challenge: fromB64u(opts.challenge),
+          user: Object.assign({}, opts.user, { id: fromB64u(opts.user.id) }),
+          excludeCredentials: (opts.excludeCredentials || []).map((c) => ({ type: c.type, id: fromB64u(c.id) })),
+        });
+        const cred = await navigator.credentials.create({ publicKey });
+        await accountApi("/api/account/recover/finish", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge: opts.challenge,
+            credential: {
+              id: toB64u(cred.rawId),
+              clientDataJSON: toB64u(cred.response.clientDataJSON),
+              attestationObject: toB64u(cred.response.attestationObject),
+            },
+          }),
+        });
+        recoverToken = null;
+        $("recoverView").classList.add("hidden");
+        showToast("New passkey made. Now sign in with it.");
+        try { await signIn(); } catch (err) {
+          showError("Your new passkey is saved. Tap Sign In to use it.");
+        }
+      }
+
+      function takeLinkParams() {
+        // Read one-time links from the address, then take them out so they aren't kept in history.
+        const params = new URLSearchParams(window.location.search);
+        const verify = params.get("verify_email");
+        const recover = params.get("recover");
+        if (!verify && !recover) return;
+        params.delete("verify_email");
+        params.delete("recover");
+        const rest = params.toString();
+        window.history.replaceState(null, "", window.location.pathname + (rest ? `?${rest}` : ""));
+        if (verify) {
+          accountApi("/api/account/email/verify", { method: "POST", body: JSON.stringify({ token: verify }) })
+            .then(() => { showToast("Recovery email confirmed."); return loadAccount(); })
+            .catch((err) => showError(err.message));
+        }
+        if (recover) {
+          recoverToken = recover;
+          $("recoverView").classList.toggle("hidden", !passkeysSupported);
+          if (!passkeysSupported) showError("This browser can't make passkeys. Open the link on a phone or computer that can.");
+        }
       }
 
       function afterRecoveryChange(res, message) {
@@ -3874,6 +4332,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
       }
 
       async function loadAccount() {
+        loadRecoveryStatus();
         try { accountToken = localStorage.getItem(ACCOUNT_KEY); } catch (_) { accountToken = null; }
         if (!accountToken) { renderAccount(); return; }
         try {
@@ -3918,6 +4377,58 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
           showError(err && err.name === "InvalidStateError"
             ? "This device already has a passkey on your account. Try another device or a security key."
             : passkeyErrorMessage(err));
+        }
+      });
+      $("showRecoverBtn").addEventListener("click", () => {
+        $("recoverForm").classList.toggle("hidden");
+        if (!$("recoverForm").classList.contains("hidden")) $("recoverEmail").focus();
+      });
+      $("recoverForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        showError("");
+        const email = $("recoverEmail").value.trim();
+        if (!email) { showError("Type your recovery email first."); return; }
+        try {
+          const res = await accountApi("/api/account/recover", { method: "POST", body: JSON.stringify({ email }) });
+          $("recoverForm").classList.add("hidden");
+          showToast(res.message);
+          showError(res.message); // Stays on screen longer than the toast
+        } catch (err) {
+          showError(err.message);
+        }
+      });
+      $("recoverMakeBtn").addEventListener("click", async () => {
+        showError("");
+        try { await makeRecoveredPasskey(); } catch (err) { showError(passkeyErrorMessage(err)); }
+      });
+      $("recoverCancelBtn").addEventListener("click", () => {
+        recoverToken = null;
+        $("recoverView").classList.add("hidden");
+      });
+      $("emailForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        showError("");
+        const email = $("recoveryEmail").value.trim();
+        if (!email) { showError("Type an email address first."); return; }
+        try {
+          const res = await accountApi("/api/account/email", { method: "POST", body: JSON.stringify({ email }) });
+          account = res.account;
+          $("recoveryEmail").value = "";
+          renderAccount();
+          showToast(account.email === email.toLowerCase() ? "That's already your recovery email." : "Check your inbox for a link to confirm it.");
+        } catch (err) {
+          showError(err.message);
+        }
+      });
+      $("emailRemoveBtn").addEventListener("click", async () => {
+        if (!window.confirm("Remove your recovery email? You'll only be able to get back in with a passkey.")) return;
+        try {
+          const res = await accountApi("/api/account/email/remove", { method: "POST", body: "{}" });
+          account = res.account;
+          renderAccount();
+          showToast("Recovery email removed.");
+        } catch (err) {
+          showError(err.message);
         }
       });
       $("signOutOthersBtn").addEventListener("click", async () => {
@@ -4228,6 +4739,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         }
         renderHomePacks();
         await loadAccount();
+        takeLinkParams(); // A recovery or confirm link from an email
 
         const params = new URLSearchParams(window.location.search);
         const urlRoom = (params.get("room") || "").trim().toUpperCase();

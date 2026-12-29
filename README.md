@@ -35,6 +35,7 @@ A passkey is a key pair made on the player's own device. The game keeps only the
 * Players can delete a saved round or their whole account at any time. The passkey itself stays on their phone until they remove it in their password settings.
 * Passkeys only work on the address they were made on. Moving the game to a new address means players make new passkeys.
 * **Getting back in after losing a phone:** an account can hold up to 10 passkeys (another phone, a computer, a security key). The account card lists them and every signed-in device. Removing a lost device's passkey also signs out every device it signed in, and players can sign out one device or every other device. Passkeys saved to iCloud Keychain or Google Password Manager already come back on a new phone signed in to the same Apple or Google account.
+* **Email recovery (optional):** a player can add an email address and confirm it from a link. If they lose every passkey, they ask for a recovery link. The link only lets them make a new passkey on the device they open it on (checked with Face ID, a fingerprint or the device PIN), never signs anyone in by itself, works once, and ends after 15 minutes. The reply is the same, and takes the same time, whether or not the address has an account. A notice goes to the address when a link is used. Mail goes out through [Resend](https://resend.com), which sees the address and the message. At most 3 mails an hour go to one address and 90 a day in all (Resend's free plan allows 100).
 * The device list shows only a short name like "Safari on iPhone", never the full browser string or an address.
 * A passkey the game has never seen takes as long to refuse, and gets the same words, as a known one with a bad signature, so sign-in can't be used to learn which passkeys have accounts.
 * Sign-in data lives in the same place as games: the SQLite file for the server version, and one private storage object in your Cloudflare account for the Cloudflare version.
@@ -132,6 +133,12 @@ To check passkey sign-in against a running copy (needs Node.js 20 or newer):
 node tests/passkey_test.mjs http://localhost:5000
 ```
 
+Email recovery, against a copy started with a pretend Resend (the test file's first lines show how):
+
+```bash
+node tests/email_recovery_test.mjs http://127.0.0.1:5058
+```
+
 And getting back in (extra passkeys, signed-in devices, equal refusal timing):
 
 ```bash
@@ -146,6 +153,8 @@ node tests/recovery_test.mjs http://localhost:5000
 | `Q21_ROOM_TTL_HOURS` | `6` | Idle hours before a room and its answers are erased. |
 | `PORT` | `5000` | Port for `python app.py`. |
 | `Q21_TRUST_PROXY` | off (on in `compose.yaml`) | Set to `1` only when exactly one reverse proxy, such as Caddy, sits in front. The per-visitor limit then uses the visitor's real address, and passkeys see the real `https` address. Without a proxy, leave it off, or visitors could fake their address. |
+| `RESEND_API_KEY` | not set | A Resend API key. Without it, email recovery stays switched off and its buttons are hidden. On Cloudflare, add it as a secret on the Worker. |
+| `Q21_MAIL_FROM` | not set (on Cloudflare, set in `wrangler.jsonc`) | The sender, such as `21 Questions <no-reply@mail.example.com>`, on a domain you verified in Resend. |
 | `Q21_PUBLIC_URL` | the address in each request | The game's public address, such as `https://play.example.com`. Used for link previews and passkeys. Set it if either shows the wrong address. |
 | `FLASK_DEBUG` | off | Local development only. When on, `python app.py` listens on this machine only (127.0.0.1). Never turn it on for a server other people can reach. |
 

@@ -202,12 +202,16 @@ class Deletion(unittest.TestCase):
               "pk1", "acct1", "{}", 0, now)
             q("INSERT INTO saved_games (id, account_id, game_key, summary, data, saved_at, expires_at) "
               "VALUES (?, ?, ?, ?, ?, ?, ?)", "g1", "acct1", "K7M9PQ:1", "{}", '{"secret":"kept"}', now, now + 99)
+            q("INSERT INTO email_tokens (token_hash, kind, account_id, email, expires_at) VALUES (?, ?, ?, ?, ?)",
+              "th1", "recover", "acct1", "del@example.com", now + 99)
+            q("INSERT INTO outbox (id, account_id, to_addr, subject, body, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+              "o1", "acct1", "del@example.com", "s", "queued-mail-body", now)
             token = A._start_session(q, "acct1")
         c = client()
         self.assertEqual(c.get("/api/account", headers={"X-Account-Token": token}).status_code, 200)
         self.assertEqual(c.post("/api/account/delete", headers={"X-Account-Token": token}).status_code, 200)
         with A.default_store.account_tx() as q:
-            for table in ("accounts", "passkeys", "saved_games", "sessions"):
+            for table in ("accounts", "passkeys", "saved_games", "sessions", "email_tokens", "outbox"):
                 column = "id" if table == "accounts" else "account_id"
                 self.assertEqual(q(f"SELECT COUNT(*) AS n FROM {table} WHERE {column} = ?", "acct1")[0]["n"], 0, table)
         self.assertNotIn(b'"secret":"kept"', db_bytes(), "deleted text is still in the database file")
@@ -288,6 +292,31 @@ class AccountUpgrade(unittest.TestCase):
         A.ensure_account_columns(no_pragma)
         A.ensure_account_columns(no_pragma)
         self.assertIn("passkey_id", self._columns(q, "sessions"))
+
+
+
+class EmailLinks(unittest.TestCase):
+    """Recovery links that have run out are refused, and a refused one changes nothing."""
+
+    def test_expired_recovery_link(self):
+        now = time.time()
+        token = "expired-link-token"
+        with A.default_store.account_tx() as q:
+            q("INSERT INTO accounts (id, name, created_at) VALUES (?, ?, ?)", "acct-exp", "Exp", now)
+            q("INSERT INTO email_tokens (token_hash, kind, account_id, email, expires_at) VALUES (?, ?, ?, ?, ?)",
+              A._hash_token(token), "recover", "acct-exp", "exp@example.com", now - 1)
+        res = client().post("/api/account/recover/options", json={"token": token})
+        self.assertEqual(res.status_code, 400)
+        # A confirm link can't be used as a recovery link, nor the other way round.
+        with A.default_store.account_tx() as q:
+            q("INSERT INTO email_tokens (token_hash, kind, account_id, email, expires_at) VALUES (?, ?, ?, ?, ?)",
+              A._hash_token("verify-kind"), "verify", "acct-exp", "exp@example.com", now + 600)
+        self.assertEqual(client().post("/api/account/recover/options", json={"token": "verify-kind"}).status_code, 400)
+
+    def test_switched_off_without_a_key(self):
+        c = client()
+        self.assertEqual(c.get("/api/account/recovery-status").get_json(), {"email": False})
+        self.assertEqual(c.post("/api/account/recover", json={"email": "a@example.com"}).status_code, 503)
 
 
 if __name__ == "__main__":

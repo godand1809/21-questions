@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import app as game
-from workers import DurableObject, Response, WorkerEntrypoint, wsgi
+from workers import DurableObject, Response, WorkerEntrypoint, fetch, wsgi
 
 ROOM_KEY = "room"
 NEW_ROOM_ATTEMPTS = 5
@@ -23,7 +23,11 @@ LIMITED_PATHS = (
     "/api/account/register/options",
     "/api/account/login/options",
     "/api/account/passkeys/options",
+    "/api/account/recover",
+    "/api/account/recover/options",
+    "/api/account/email",
 )
+SWEEP_KEY = "last_sweep"
 
 
 def _json_error(message, status):
@@ -121,8 +125,21 @@ class Accounts(DurableObject):
             game.ensure_account_columns(self._query)  # Columns added since launch
             self.schema_ready = True
 
+    def _mail_config(self):
+        """The Resend key is a secret on the Worker; the sender address is in wrangler.jsonc."""
+        def setting(name):
+            try:
+                value = getattr(self.env, name)
+            except AttributeError:
+                return ""
+            text = "" if value is None else str(value)
+            return "" if text in ("undefined", "null") else text
+
+        return {"key": setting("RESEND_API_KEY"), "from": setting("Q21_MAIL_FROM"), "url": game.RESEND_URL}
+
     async def fetch(self, request):
         self._ensure_schema()
+        mail_flag = {"pending": False}
 
         @contextmanager
         def account_tx():
@@ -131,19 +148,41 @@ class Accounts(DurableObject):
         def bound_app(environ, start_response):
             environ["q21.account_tx"] = account_tx
             environ["q21.visitor_checked"] = True  # The Worker in front applies the limit
+            environ["q21.mail"] = self._mail_config()
+            environ["q21.mail_flag"] = mail_flag
             environ["wsgi.input_terminated"] = True
             return game.app(environ, start_response)
 
         response = await wsgi.fetch(bound_app, request, self.env)
-        if not await self.ctx.storage.getAlarm():  # No daily clean-up planned yet
+        if mail_flag["pending"]:
+            # Send right after this reply, from the alarm, so the reply's timing never
+            # depends on whether a mail went out.
+            await self.ctx.storage.setAlarm(int(time.time() * 1000) + 50)
+        elif not await self.ctx.storage.getAlarm():  # No daily clean-up planned yet
             await self.ctx.storage.setAlarm(int((time.time() + ACCOUNT_SWEEP_SECONDS) * 1000))
         return response
 
     async def alarm(self, *_):
-        """Once a day: erase old sessions, unused sign-in attempts and saved games past 30 days."""
+        """Send queued recovery mail; once a day, erase old sessions, attempts and saved games."""
         self._ensure_schema()
-        game.delete_expired_account_data(self._query, time.time())
-        await self.ctx.storage.setAlarm(int((time.time() + ACCOUNT_SWEEP_SECONDS) * 1000))
+        cfg = self._mail_config()
+        rows = game.take_outbox(self._query)
+        if cfg["key"] and cfg["from"]:
+            for row in rows:
+                url, headers, body = game.resend_payload(cfg, row)
+                try:
+                    res = await fetch(url, method="POST", headers=headers, body=body)
+                    if res.status >= 300:
+                        print("A recovery email couldn't be sent:", res.status)  # Never the address
+                except Exception:  # noqa: BLE001
+                    print("A recovery email couldn't be sent.")
+        now = time.time()
+        last = float(self.ctx.storage.kv.get(SWEEP_KEY) or 0)
+        if now - last >= ACCOUNT_SWEEP_SECONDS - 60:
+            game.delete_expired_account_data(self._query, now)
+            self.ctx.storage.kv.put(SWEEP_KEY, str(now))
+            last = now
+        await self.ctx.storage.setAlarm(int((last + ACCOUNT_SWEEP_SECONDS) * 1000))
 
 
 class Default(WorkerEntrypoint):

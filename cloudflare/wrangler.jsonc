@@ -22,6 +22,11 @@
     { "tag": "v2", "new_sqlite_classes": ["Accounts"] }
   ],
 
+  // Recovery emails go out through Resend from this address (a subdomain, so the main
+  // domain's own mail is untouched). The Resend key is a secret: RESEND_API_KEY.
+  // Without that secret, email recovery stays switched off and everything else works.
+  "vars": { "Q21_MAIL_FROM": "21 Questions <no-reply@mail.via-protege.com>" },
+
   // Each visitor may create or join rooms, or start a sign-in, at most 20 times a minute.
   "ratelimits": [
     { "name": "JOIN_LIMITER", "namespace_id": "2101", "simple": { "limit": 20, "period": 60 } }
