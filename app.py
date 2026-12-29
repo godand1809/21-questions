@@ -453,6 +453,8 @@ def _get_player_token():
 
 def _visitor_allowed():
     """Per-visitor limit on creating and joining rooms (server version)."""
+    if request.environ.get("q21.visitor_checked"):
+        return True  # The Cloudflare version already counted this try in worker.py
     allow = getattr(_store(), "allow", None)
     if allow is None:
         return True  # The Cloudflare version enforces its own limit in worker.py

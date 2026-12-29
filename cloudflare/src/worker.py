@@ -122,6 +122,7 @@ class Accounts(DurableObject):
 
         def bound_app(environ, start_response):
             environ["q21.account_tx"] = account_tx
+            environ["q21.visitor_checked"] = True  # The Worker in front applies the limit
             environ["wsgi.input_terminated"] = True
             return game.app(environ, start_response)
 
