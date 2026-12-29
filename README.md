@@ -103,7 +103,18 @@ Good to know:
 ## Test
 
 ```bash
+python3 tests/round_rules_test.py        # Lock and reveal rules; needs only Python
 .venv/bin/python tests/smoke_test.py
+.venv/bin/python tests/access_test.py    # Who may see and change what
+```
+
+The ten fail-closed checks from the launch plan (see [docs/SECURITY_CONTRACT.md](docs/SECURITY_CONTRACT.md))
+run against a running copy with Playwright:
+
+```bash
+npm install
+Q21_DB_PATH=/tmp/q21-test.db .venv/bin/gunicorn --chdir tests test_server:app --workers 2 --threads 4 -b 127.0.0.1:5055 &
+npm run test:fail-closed                 # Or Q21_URL=http://localhost:8787 for the Cloudflare version
 ```
 
 To play a full game against a running copy of either version:

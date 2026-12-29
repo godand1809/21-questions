@@ -37,9 +37,9 @@ assert created["state"]["players"]["me"] == "Zoë <b>"
 status, joined, _ = call(f"/api/rooms/{code.lower()}/join", body={"name": "Sam"})
 assert status == 200, joined
 t2 = joined["token"]
-assert call(room + "/join", body={})[0] == 409
+assert call(room + "/join", body={})[0] == 404  # A full room looks like a wrong code
 assert call(room + "/join", body={"token": t2})[1]["role"] == "p2"
-assert call(room + "/state", "wrong")[0] == 403
+assert call(room + "/state", "wrong")[0] == 404
 assert call("/api/rooms/ZZZZZZ/state", t1)[0] == 404
 assert call("/api/rooms/bad!/state", t1)[0] == 404
 assert call(room + "/custom", t1, {"text": "x" * 20000})[0] == 413

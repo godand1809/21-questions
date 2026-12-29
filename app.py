@@ -13,6 +13,8 @@ from urllib.parse import urlsplit
 
 from flask import Flask, Response, jsonify, request
 
+import round_rules as rules
+
 app = Flask(__name__)
 if os.environ.get("Q21_TRUST_PROXY", "").lower() in ("1", "true"):
     # Behind exactly one reverse proxy (Caddy in compose.yaml): take the visitor's
@@ -478,6 +480,43 @@ def _identify_role(room, token):
     return None
 
 
+ROOM_NOT_FOUND = "Room not found. Check the code, and note that each room holds two players."
+
+
+def _room_not_found():
+    """The one answer for an unknown, expired, full or someone else's room.
+
+    Wrong code, wrong token and a room you aren't in all look exactly alike, so
+    nobody can use the answers to find out which room codes exist.
+    """
+    return jsonify({"error": ROOM_NOT_FOUND}), 404
+
+
+def _room_is_open(room):
+    """False for a missing room and for one past its lifetime, even before it is erased."""
+    return bool(room) and not is_expired(room, time.time())
+
+
+def _member_role(room, token):
+    """The room membership check every room route goes through.
+
+    Returns "p1" or "p2" only for an open room and the token of one of its two
+    players; None otherwise. Tokens belong to one room, so a token from another
+    room never matches.
+    """
+    if not _room_is_open(room):
+        return None
+    return _identify_role(room, token)
+
+
+def _question_status(question):
+    """The lock state of a stored question, read through the rules module."""
+    status = rules.status_of(question["answers"])
+    if question["revealed"] != (status == rules.REVEALED):
+        return "inconsistent"  # Damaged data: show no partner answer, take no lock
+    return status
+
+
 def _find_question(room, qid):
     if room["current"] and room["current"]["id"] == qid:
         return room["current"]
@@ -539,9 +578,8 @@ def _serialize_room(room, role):
     current_out = None
     if room["current"]:
         c = room["current"]
-        revealed = c["revealed"]
-        my_ans = c["answers"].get(role)
-        partner_ans = c["answers"].get(other)
+        status = _question_status(c)
+        revealed = status == rules.REVEALED
         current_out = {
             "id": c["id"],
             "num": c["num"],
@@ -550,29 +588,36 @@ def _serialize_room(room, role):
             "is_custom": c["is_custom"],
             "favorite": c["favorite"],
             "revealed": revealed,
-            "my_answer": my_ans,
-            "partner_submitted": partner_ans is not None,
+            "my_answer": rules.visible_answer(status, c["answers"], role, role),
+            # Before the reveal a partner's answer is a bare yes/no: no text, length or hash
+            "partner_submitted": rules.partner_locked(c["answers"], role),
             # Blind reveal: NEVER send partner's answer until both have answered
-            "partner_answer": partner_ans if revealed else None,
+            "partner_answer": rules.visible_answer(status, c["answers"], role, other),
             "my_reaction": c["reactions"].get(role),
             "partner_reaction": c["reactions"].get(other),
         }
+        if revealed and c.get("vibe"):
+            current_out["vibe_matches"] = rules.matched_vibe_tags(c["vibe"], role)
 
-    history_out = [
-        {
+    history_out = []
+    for h in room["history"]:
+        h_status = _question_status(h)
+        item = {
             "id": h["id"],
             "num": h["num"],
             "text": h["text"],
             "pack_name": h["pack_name"],
             "is_custom": h["is_custom"],
             "favorite": h["favorite"],
-            "my_answer": h["answers"].get(role),
-            "partner_answer": h["answers"].get(other),
+            "my_answer": rules.visible_answer(h_status, h["answers"], role, role),
+            # Only revealed questions are ever archived; this check keeps it that way.
+            "partner_answer": rules.visible_answer(h_status, h["answers"], role, other),
             "my_reaction": h["reactions"].get(role),
             "partner_reaction": h["reactions"].get(other),
         }
-        for h in room["history"]
-    ]
+        if h_status == rules.REVEALED and h.get("vibe"):
+            item["vibe_matches"] = rules.matched_vibe_tags(h["vibe"], role)
+        history_out.append(item)
 
     return {
         "code": room["code"],
@@ -951,10 +996,10 @@ def join_room(code):
     now = time.time()
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found. Double-check the code."}), 404
+        if not _room_is_open(room):
+            return _room_not_found()
 
-        existing_role = _identify_role(room, existing_token)
+        existing_role = _member_role(room, existing_token)
         if existing_role:
             room["updated_at"] = now
             return jsonify(
@@ -966,7 +1011,7 @@ def join_room(code):
             )
 
         if room["players"].get("p2") is not None:
-            return jsonify({"error": "This room already has 2 players."}), 409
+            return _room_not_found()  # Same answer as a wrong code, so codes can't be probed
 
         token = secrets.token_urlsafe(16)
         room["players"]["p2"] = {"name": name, "token_hash": _hash_token(token)}
@@ -987,11 +1032,9 @@ def room_state(code):
     code = _clean_text(code, 12).upper()
     token = _get_player_token()
     room = _store().read(code)
-    if not room:
-        return jsonify({"error": "Room expired or not found."}), 404
-    role = _identify_role(room, token)
+    role = _member_role(room, token)
     if not role:
-        return jsonify({"error": "Unauthorized for this room."}), 403
+        return _room_not_found()
     return jsonify(_serialize_room(room, role))
 
 
@@ -1006,11 +1049,9 @@ def change_pack(code):
         return jsonify({"error": "Invalid topic pack."}), 400
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         room["pack_id"] = pack_id
         # If explicitly requested and current question hasn't been answered/revealed yet, swap prompt
         if draw_now and room["status"] == "playing" and (
@@ -1035,11 +1076,9 @@ def draw_next(code):
     skip_current = bool(data.get("skip", False))
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         if room["players"].get("p2") is None:
             return jsonify({"error": "Wait for Player 2 to join first."}), 400
         if room["status"] == "recap":
@@ -1070,11 +1109,9 @@ def set_custom_question(code):
         return jsonify({"error": "Type a question first."}), 400
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         if room["status"] == "recap":
             return jsonify({"error": "Start a new round to ask another question."}), 400
 
@@ -1114,20 +1151,24 @@ def submit_answer(code):
         return jsonify({"error": "Write your answer before locking it in."}), 400
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         if room["status"] != "playing" or not room["current"]:
             return jsonify({"error": "No active question right now."}), 400
-        if room["current"]["revealed"]:
-            return jsonify({"error": "Both answers are already revealed!"}), 400
-
-        room["current"]["answers"][role] = answer
-        if room["current"]["answers"]["p1"] is not None and room["current"]["answers"]["p2"] is not None:
-            room["current"]["revealed"] = True
-        room["updated_at"] = time.time()
+        current = room["current"]
+        try:
+            # The whole lock, and the reveal it may cause, happens inside this one
+            # storage transaction, so two players locking at once can't race.
+            result = rules.apply_lock(_question_status(current), current["answers"], role, answer)
+        except rules.LockRefused as exc:
+            if exc.reason == "answer_locked":
+                return jsonify({"error": "Your answer is locked in and can't be changed."}), 409
+            return jsonify({"error": "This question can't take answers right now."}), 400
+        if result.changed:
+            current["answers"] = dict(result.answers)
+            current["revealed"] = result.next == rules.REVEALED
+            room["updated_at"] = time.time()
         return jsonify(_serialize_room(room, role))
 
 
@@ -1139,11 +1180,9 @@ def toggle_favorite(code):
     qid = _clean_text(data.get("id"), 16)
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
 
         item = _find_question(room, qid)
         if not item:
@@ -1166,11 +1205,9 @@ def set_reaction(code):
         return jsonify({"error": "That reaction isn't available."}), 400
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         item = _find_question(room, qid)
         if not item:
             return jsonify({"error": "Question not found."}), 404
@@ -1187,11 +1224,9 @@ def end_to_recap(code):
     token = _get_player_token()
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         if room["current"] and room["current"]["revealed"]:
             room["history"].append(room["current"])
         room["current"] = None
@@ -1208,11 +1243,9 @@ def restart_round(code):
     pack_id = _clean_text(data.get("pack_id"), 24)
 
     with _store().edit(code) as room:
-        if not room:
-            return jsonify({"error": "Room not found."}), 404
-        role = _identify_role(room, token)
+        role = _member_role(room, token)
         if not role:
-            return jsonify({"error": "Unauthorized."}), 403
+            return _room_not_found()
         if pack_id in PACK_MAP:
             room["pack_id"] = pack_id
         room["history"] = []
@@ -1268,6 +1301,11 @@ def delete_expired_account_data(q, now):
     q("DELETE FROM challenges WHERE expires_at < ?", now)
     q("DELETE FROM sessions WHERE expires_at < ?", now)
     q("DELETE FROM saved_games WHERE expires_at < ?", now)
+
+
+# Unknown passkeys and failed checks get the same answer, so it can't be used to
+# learn which passkeys have accounts here.
+PASSKEY_REFUSED = "That passkey couldn't be used here. If you deleted your account, make a new one."
 
 
 class PasskeyError(Exception):
@@ -1727,17 +1765,17 @@ def passkey_login():
                 "SELECT account_id, public_key, sign_count FROM passkeys WHERE id = ?", passkey_id
             )
             if not rows:
-                raise PasskeyError("This passkey isn't linked to an account here.")
+                raise PasskeyError(PASSKEY_REFUSED)
             row = rows[0]
             if user_handle and b64url_encode(user_handle) != row["account_id"]:
-                raise PasskeyError("This passkey isn't linked to an account here.")
+                raise PasskeyError(PASSKEY_REFUSED)
             message = auth_data + hashlib.sha256(client_data_raw).digest()
             if not verify_signature(_key_from_json(row["public_key"]), message, signature):
-                raise PasskeyError("That passkey couldn't be checked. Please try again.")
+                raise PasskeyError(PASSKEY_REFUSED)
             count, stored = int.from_bytes(auth_data[33:37], "big"), int(row["sign_count"])
             if (count or stored) and count <= stored:
                 # A counter that goes backwards can mean a copied key, so refuse it.
-                raise PasskeyError("That passkey couldn't be checked. Please try again.")
+                raise PasskeyError(PASSKEY_REFUSED)
             q("UPDATE passkeys SET sign_count = ? WHERE id = ?", count, passkey_id)
             token = _start_session(q, row["account_id"])
             account = q("SELECT * FROM accounts WHERE id = ?", row["account_id"])[0]

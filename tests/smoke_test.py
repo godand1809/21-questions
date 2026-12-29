@@ -9,9 +9,9 @@ def P(path,tok=None,**b): return c.post('/api/rooms'+path,json=b,headers={'X-Pla
 def G(code,tok): return c.get(f'/api/rooms/{code}/state',headers={'X-Player-Token':tok})
 packs=c.get('/api/packs').json; print([(p['id'],p['count']) for p in packs]); assert packs[-1]['count']==123==len({x['text'] for x in A.ALL_CURATED})
 x=P('',name='<b>A',pack_id='rather'); assert x.status_code==201; x=x.json; k=x['state']['code'];t1=x['token']
-t2=P(f'/{k}/join',name='B').json['token']; assert P(f'/{k}/join').status_code==409
+t2=P(f'/{k}/join',name='B').json['token']; assert P(f'/{k}/join').status_code==404
 assert P(f'/{k}/join',token=t2).json['role']=='p2'
-assert G(k,'bad').status_code==403 and G(k,'').status_code==403 and G('ZZZZZZ',t1).status_code==404
+assert G(k,'bad').status_code==404 and G(k,'').status_code==404 and G('ZZZZZZ',t1).status_code==404
 def rnd():
     q=G(k,t1).json['current']['id']
     assert P(f'/{k}/react',t1,id=q,emoji='🔥').status_code==400
@@ -20,7 +20,7 @@ def rnd():
     P(f'/{k}/answer',t2,answer='mine'); return q
 q=rnd()
 assert P(f'/{k}/react',t1,id=q,emoji='<x>').status_code==400
-assert P(f'/{k}/react','no',id=q,emoji='🔥').status_code==403
+assert P(f'/{k}/react','no',id=q,emoji='🔥').status_code==404
 P(f'/{k}/react',t1,id=q,emoji='❤️'); o=G(k,t2).json['current']; assert o['partner_reaction']=='❤️' and o['my_reaction'] is None
 P(f'/{k}/react',t1,id=q,emoji=''); assert G(k,t2).json['current']['partner_reaction'] is None
 P(f'/{k}/draw',t1); assert P(f'/{k}/react',t2,id=q,emoji='👏').json['history'][0]['my_reaction']=='👏'
@@ -32,7 +32,7 @@ assert stat.S_IMODE(os.stat(d+'/t.db').st_mode)==0o600
 # hostile input
 assert c.post('/api/rooms',json=[1]).status_code==201
 assert P('',name='x'*20000).status_code==413
-assert G(k,'t\xe9').status_code==403
+assert G(k,'t\xe9').status_code==404
 assert c.get('/').headers['Content-Security-Policy'] and G(k,t1).headers['Cache-Control']=='no-store'
 # no inline scripts: the page loads /app.js and the policy forbids inline code
 pg=c.get('/'); csp=pg.headers['Content-Security-Policy']; js=c.get('/app.js')
@@ -58,7 +58,7 @@ st=[P('').status_code for _ in range(8)]
 assert st.count(201)==3 and st.count(503)==5 and G(kc,kt).status_code==200
 assert A.default_store.conn.execute('select count(*) from rooms').fetchone()[0]==5
 # tokens are read from the header only, never from the address
-assert c.get(f'/api/rooms/{kc}/state?token={kt}').status_code==403
+assert c.get(f'/api/rooms/{kc}/state?token={kt}').status_code==404
 # per-visitor limit on creating and joining
 A.default_store.conn.execute('delete from tries'); A.MAX_TRIES_PER_MINUTE=2
 assert [P('/ZZZZZZ/join').status_code for _ in range(3)]==[404,404,429]

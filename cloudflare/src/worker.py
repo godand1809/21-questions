@@ -159,8 +159,8 @@ class Default(WorkerEntrypoint):
 
         if not creating:
             code = _room_code(path)
-            if not code:
-                return _json_error("Room not found. Double-check the code.", 404)
+            if not code:  # Same answer as any other room you can't open
+                return _json_error(game.ROOM_NOT_FOUND, 404)
             return await self.env.ROOMS.getByName(code).fetch(request.js_object)
 
         for _ in range(NEW_ROOM_ATTEMPTS):

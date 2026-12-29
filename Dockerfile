@@ -2,7 +2,7 @@ FROM python:3.13-slim
 WORKDIR /srv
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY app.py .
+COPY app.py round_rules.py ./
 # Run as an ordinary user; /data is the only place the app may write.
 RUN useradd --system --uid 10001 q21 && install -d -o q21 -m 700 /data
 USER q21

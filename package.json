@@ -1,0 +1,11 @@
+{
+  "name": "21-questions-tests",
+  "private": true,
+  "description": "Only for the test suites in tests/. The game itself needs no Node.js.",
+  "scripts": {
+    "test:fail-closed": "node --test tests/fail_closed.mjs"
+  },
+  "devDependencies": {
+    "playwright": "^1.57.0"
+  }
+}
