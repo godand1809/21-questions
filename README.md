@@ -19,6 +19,7 @@ Switch decks before creating a room or anytime during a round:
 
 * **Blind "Both Answer" reveal:** Both players write their answer privately; neither can see the other's response until both lock in.
 * **Reactions:** After the reveal, tap an emoji on your partner's answer. Tap it again to remove it.
+* **Guided Pacing (optional):** Tick "Guided pacing" when creating a room and the 21 questions follow a deliberate arc: seven warm-ups, then seven values and lifestyle prompts, then seven deep ones. Rerolls and skips advance along the arc instead of leaving it, and the question header shows which segment you are in. Switching topic packs mid-round returns the room to shuffle pacing.
 * **Skip / Reroll & Favorites:** Swap out prompts without burning one of the 21 slots, and tap the heart to bookmark standout answers.
 * **End-of-round Recap:** Side-by-side view of every answered question with a **Favorites Only** filter and one-tap **Play Again**.
 * **Print / Save as PDF:** An ink-friendly recap from your browser's own print dialog. It prints what is on screen, so the favorites filter applies.
@@ -108,6 +109,7 @@ Good to know:
 
 ```bash
 python3 tests/round_rules_test.py        # Lock and reveal rules; needs only Python
+python3 tests/pacing_rules_test.py       # Guided pacing arc rules; needs only Python
 .venv/bin/python tests/smoke_test.py
 .venv/bin/python tests/access_test.py    # Who may see and change what
 ```
@@ -165,3 +167,4 @@ node tests/recovery_test.mjs http://localhost:5000
 * Expired rooms can no longer be opened. They are erased the next time someone uses the app after expiry (checked at most every 10 minutes).
 * Add `q21.db*` to `.gitignore`, and keep the file off any public folder.
 * On hosts with temporary disks, point `Q21_DB_PATH` at a persistent volume or games will vanish on redeploy.
+

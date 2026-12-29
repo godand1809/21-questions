@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from flask import Flask, Response, has_request_context, jsonify, request
 
 import round_rules as rules
+import pacing_rules as pacing
 
 app = Flask(__name__)
 if os.environ.get("Q21_TRUST_PROXY", "").lower() in ("1", "true"):
@@ -530,7 +531,18 @@ def _draw_question(room, pack_id=None, shuffle=False):
     pid = room["pack_id"]
 
     used_texts = set(room["seen_texts"])
-    if pid == "mix":
+
+    # Guided pacing: follow the planned warm-up -> values -> deep arc. Rerolls
+    # and skips advance to the next planned question; when the plan runs out,
+    # the normal draw logic takes back over. Custom questions bypass this.
+    guided_entry = None
+    if room.get("pacing") == "guided":
+        guided_entry = pacing.next_from_plan(room.get("guided_plan") or [], used_texts)
+
+    if guided_entry:
+        text = guided_entry["text"]
+        source_pack = guided_entry["pack_name"]
+    elif pid == "mix":
         pool = [item for item in ALL_CURATED if item["text"] not in used_texts]
         if not pool:
             pool = list(ALL_CURATED)
@@ -557,7 +569,12 @@ def _draw_question(room, pack_id=None, shuffle=False):
         "id": secrets.token_hex(4),
         "num": len(room["history"]) + 1,
         "text": text,
-        "pack_name": source_pack,
+        "pack_name": (
+            source_pack
+            if not guided_entry
+            else source_pack + " \u00b7 " + pacing.SEGMENT_LABELS[guided_entry["segment"] - 1]
+        ),
+        "segment": guided_entry["segment"] if guided_entry else None,
         "is_custom": False,
         "favorite": False,
         "answers": {"p1": None, "p2": None},
@@ -626,6 +643,7 @@ def _serialize_room(room, role):
         "round": room["round"],
         "role": role,
         "pack_id": room["pack_id"],
+        "pacing": room.get("pacing", "shuffle"),
         "players": {
             "p1": p1["name"] if p1 else None,
             "p2": p2["name"] if p2 else None,
@@ -946,6 +964,13 @@ def list_packs():
     )
 
 
+def _build_guided_plan():
+    """The full 21-question guided arc for a new room, drawn from the curated packs."""
+    packs = {p["id"]: list(p["questions"]) for p in PACKS if p["id"] != "mix"}
+    names = {p["id"]: p["short"] for p in PACKS}
+    return pacing.build_guided_plan(packs, names, secrets.choice)
+
+
 @app.route("/api/rooms", methods=["POST"])
 def create_room():
     if not _visitor_allowed():
@@ -955,6 +980,7 @@ def create_room():
     pack_id = _clean_text(data.get("pack_id"), 24)
     if pack_id not in PACK_MAP:
         pack_id = "icebreakers"
+    pacing_mode = "guided" if _clean_text(data.get("pacing"), 8) == "guided" else "shuffle"
     now = time.time()
 
     token = secrets.token_urlsafe(16)
@@ -965,6 +991,8 @@ def create_room():
             "status": "waiting",
             "round": 1,
             "pack_id": pack_id,
+            "pacing": pacing_mode,
+            "guided_plan": _build_guided_plan() if pacing_mode == "guided" else [],
             "players": {
                 # Only a hash of the token is stored, never the token itself.
                 "p1": {"name": name, "token_hash": _hash_token(token)},
@@ -1054,6 +1082,10 @@ def change_pack(code):
         if not role:
             return _room_not_found()
         room["pack_id"] = pack_id
+        # Switching decks leaves the guided arc behind: the planned arc belongs
+        # to the packs it was drawn from.
+        room["pacing"] = "shuffle"
+        room["guided_plan"] = []
         # If explicitly requested and current question hasn't been answered/revealed yet, swap prompt
         if draw_now and room["status"] == "playing" and (
             not room["current"]
@@ -3166,6 +3198,9 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         <input id="createName" type="text" maxlength="24" placeholder="e.g. Alex" autocomplete="nickname" />
         <label>Starting topic pack</label>
         <div id="homePackGrid" class="pack-grid"></div>
+        <div style="margin-top:8px;">
+          <label for="guidedPacing"><input id="guidedPacing" type="checkbox" /> Guided pacing: warm-up, then values, then deep</label>
+        </div>
         <button class="btn btn-primary" type="submit">Create Private Room</button>
       </form>
 
@@ -3771,6 +3806,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
             body: JSON.stringify({
               name: $("createName").value.trim(),
               pack_id: selectedHomePack,
+              pacing: $("guidedPacing") && $("guidedPacing").checked ? "guided" : "shuffle",
             }),
           });
           saveSession(res.state.code, res.token);
@@ -4797,3 +4833,5 @@ if __name__ == "__main__":
     debug = os.environ.get("FLASK_DEBUG", "").lower() in ("1", "true")
     # The debugger can run code, so in debug mode listen on this machine only.
     app.run(host="127.0.0.1" if debug else "0.0.0.0", port=port, debug=debug)
+
+
