@@ -66,5 +66,5 @@ Tests: `tests/round_rules_test.py` tries every sequence of up to five locks, abo
 | 6 | Deletion cascade | Account, passkey, sessions, saved rounds, room rows, database file and logs tested. Not built: a "deleted by partner" mark on a partner's saved copy, backups horizon (plan phase 2) |
 | 7 | Blocked user in match, invite, nudge or room | Skipped: no blocking, matching, stranger invites or nudges yet |
 | 8 | One-sided skip looks like a mutual skip | Tested |
-| 9 | Enumeration of room codes and passkeys | Tested (by status and words; equal timing for passkeys is plan item B1) |
+| 9 | Enumeration of room codes and passkeys | Tested by status and words here, and passkey refusal timing in tests/recovery_test.mjs (an unknown passkey is checked against a stand-in key, so it takes as long as a known one with a bad signature). Email-based recovery isn't built yet; when it is, its reply and timing must not depend on whether the address has an account |
 | 10 | Third client reading a revealed answer | Tested |

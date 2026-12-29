@@ -251,5 +251,44 @@ class Deletion(unittest.TestCase):
                 self.assertNotIn("http", part, part)
 
 
+
+class AccountUpgrade(unittest.TestCase):
+    """Databases made before passkey recovery get the new columns, once, without losing rows."""
+
+    def _old_database(self):
+        import sqlite3
+
+        conn = sqlite3.connect(":memory:", isolation_level=None)
+        self.addCleanup(conn.close)
+        for statement in A.ACCOUNT_SCHEMA:  # The tables as first launched
+            conn.execute(statement)
+        conn.execute("INSERT INTO sessions (token_hash, account_id, created_at, expires_at) VALUES ('h', 'a', 1, 2)")
+        return conn, A._sqlite_query(conn)
+
+    def _columns(self, q, table):
+        return {row["name"] for row in q(f"PRAGMA table_info({table})")}
+
+    def test_columns_added_once(self):
+        conn, q = self._old_database()
+        A.ensure_account_columns(q)
+        A.ensure_account_columns(q)  # A second start changes nothing
+        self.assertLessEqual({"label", "last_used_at", "passkey_id"}, self._columns(q, "sessions"))
+        self.assertLessEqual({"label", "last_used_at"}, self._columns(q, "passkeys"))
+        self.assertEqual(q("SELECT label, passkey_id FROM sessions")[0], {"label": "", "passkey_id": ""})
+
+    def test_works_where_table_info_is_refused(self):
+        # If a storage engine refuses PRAGMA, adding a column that exists must still be harmless.
+        conn, q = self._old_database()
+
+        def no_pragma(sql, *params):
+            if sql.startswith("PRAGMA"):
+                raise RuntimeError("not authorized")
+            return q(sql, *params)
+
+        A.ensure_account_columns(no_pragma)
+        A.ensure_account_columns(no_pragma)
+        self.assertIn("passkey_id", self._columns(q, "sessions"))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

@@ -18,7 +18,12 @@ ROOM_KEY = "room"
 NEW_ROOM_ATTEMPTS = 5
 ACCOUNTS_NAME = "accounts"
 ACCOUNT_SWEEP_SECONDS = 24 * 60 * 60
-LIMITED_PATHS = ("/join", "/api/account/register/options", "/api/account/login/options")
+LIMITED_PATHS = (
+    "/join",
+    "/api/account/register/options",
+    "/api/account/login/options",
+    "/api/account/passkeys/options",
+)
 
 
 def _json_error(message, status):
@@ -113,6 +118,7 @@ class Accounts(DurableObject):
         if not getattr(self, "schema_ready", False):
             for statement in game.ACCOUNT_SCHEMA:
                 self.ctx.storage.sql.exec(statement)
+            game.ensure_account_columns(self._query)  # Columns added since launch
             self.schema_ready = True
 
     async def fetch(self, request):

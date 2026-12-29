@@ -34,6 +34,9 @@ A passkey is a key pair made on the player's own device. The game keeps only the
 * A signed-in player's finished rounds, both players' answers included, are kept in their account for 30 days, then erased. The recap screen tells both players this.
 * Players can delete a saved round or their whole account at any time. The passkey itself stays on their phone until they remove it in their password settings.
 * Passkeys only work on the address they were made on. Moving the game to a new address means players make new passkeys.
+* **Getting back in after losing a phone:** an account can hold up to 10 passkeys (another phone, a computer, a security key). The account card lists them and every signed-in device. Removing a lost device's passkey also signs out every device it signed in, and players can sign out one device or every other device. Passkeys saved to iCloud Keychain or Google Password Manager already come back on a new phone signed in to the same Apple or Google account.
+* The device list shows only a short name like "Safari on iPhone", never the full browser string or an address.
+* A passkey the game has never seen takes as long to refuse, and gets the same words, as a known one with a bad signature, so sign-in can't be used to learn which passkeys have accounts.
 * Sign-in data lives in the same place as games: the SQLite file for the server version, and one private storage object in your Cloudflare account for the Cloudflare version.
 
 ## Run
@@ -127,6 +130,12 @@ To check passkey sign-in against a running copy (needs Node.js 20 or newer):
 
 ```bash
 node tests/passkey_test.mjs http://localhost:5000
+```
+
+And getting back in (extra passkeys, signed-in devices, equal refusal timing):
+
+```bash
+node tests/recovery_test.mjs http://localhost:5000
 ```
 
 ## Settings for the Server Version (all optional)

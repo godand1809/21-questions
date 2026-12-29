@@ -11,7 +11,7 @@ import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Response, has_request_context, jsonify, request
 
 import round_rules as rules
 
@@ -322,6 +322,7 @@ class SqliteStore:
         conn.execute("CREATE INDEX IF NOT EXISTS tries_visitor ON tries (visitor, ts)")
         for statement in ACCOUNT_SCHEMA:  # Optional passkey sign-in
             conn.execute(statement)
+        ensure_account_columns(_sqlite_query(conn))
         self.conn, self.pid, self.last_prune = conn, os.getpid(), 0.0
         return conn
 
@@ -1268,6 +1269,8 @@ SESSION_DAYS = 30
 SAVED_GAME_DAYS = 30
 MAX_SAVED_GAMES = 50
 MAX_SESSIONS_PER_ACCOUNT = 10
+MAX_PASSKEYS_PER_ACCOUNT = 10
+SESSION_TOUCH_SECONDS = 60 * 60  # How often "last used" is updated
 MAX_LIVE_CHALLENGES = 1000
 CHALLENGE_SECONDS = 5 * 60
 MAX_SAVED_GAME_BYTES = 64 * 1024
@@ -1294,6 +1297,32 @@ ACCOUNT_SCHEMA = [
     "CREATE INDEX IF NOT EXISTS saved_games_account ON saved_games (account_id, saved_at)",
     "CREATE INDEX IF NOT EXISTS saved_games_expiry ON saved_games (expires_at)",
 ]
+
+# Columns added after the first launch. Live databases already have the tables above,
+# so these are added one by one when missing (see ensure_account_columns).
+ACCOUNT_COLUMNS = [
+    ("sessions", "label", "TEXT NOT NULL DEFAULT ''"),  # e.g. "Safari on iPhone", never the full browser string
+    ("sessions", "last_used_at", "REAL NOT NULL DEFAULT 0"),
+    ("sessions", "passkey_id", "TEXT NOT NULL DEFAULT ''"),  # The passkey that started it
+    ("passkeys", "label", "TEXT NOT NULL DEFAULT ''"),  # The device it was made on
+    ("passkeys", "last_used_at", "REAL NOT NULL DEFAULT 0"),
+]
+
+
+def ensure_account_columns(q):
+    """Add any missing column from ACCOUNT_COLUMNS. Safe to run on every start."""
+    for table, column, kind in ACCOUNT_COLUMNS:
+        try:
+            have = {row["name"] for row in q(f"PRAGMA table_info({table})")}
+        except Exception:  # noqa: BLE001 - fall back to trying the change itself
+            have = None
+        if have is not None and column in have:
+            continue
+        try:
+            q(f"ALTER TABLE {table} ADD COLUMN {column} {kind}")
+        except Exception as exc:  # noqa: BLE001
+            if "duplicate column" not in str(exc).lower():
+                raise
 
 
 def delete_expired_account_data(q, now):
@@ -1595,13 +1624,48 @@ def _new_challenge(q, kind, account_id="", name=""):
     return challenge
 
 
-def _start_session(q, account_id):
+def _device_label():
+    """A short, coarse name for this device, like "Safari on iPhone". Nothing more is kept."""
+    ua = request.headers.get("User-Agent", "")[:512] if has_request_context() else ""
+    if "iPhone" in ua:
+        device = "iPhone"
+    elif "iPad" in ua:
+        device = "iPad"
+    elif "Android" in ua:
+        device = "Android phone" if "Mobile" in ua else "Android tablet"
+    elif "CrOS" in ua:
+        device = "Chromebook"
+    elif "Macintosh" in ua:
+        device = "Mac"
+    elif "Windows" in ua:
+        device = "Windows PC"
+    elif "Linux" in ua:
+        device = "Linux computer"
+    else:
+        device = "Unknown device"
+    for marker, browser in (
+        ("Edg", "Edge"), ("SamsungBrowser", "Samsung Internet"), ("Firefox/", "Firefox"),
+        ("FxiOS", "Firefox"), ("CriOS", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"),
+    ):
+        if marker in ua:
+            return f"{browser} on {device}"
+    return device
+
+
+def _public_id(kind, private_id):
+    """A short stand-in id for a passkey or session, safe to show in the page."""
+    return hashlib.sha256(f"{kind}:{private_id}".encode()).hexdigest()[:20]
+
+
+def _start_session(q, account_id, passkey_id=""):
     """Make a sign-in token for this device. Only its hash is stored."""
     now = time.time()
     token = secrets.token_urlsafe(24)
     q(
-        "INSERT INTO sessions (token_hash, account_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
-        _hash_token(token), account_id, now, now + SESSION_DAYS * 86400,
+        "INSERT INTO sessions (token_hash, account_id, created_at, expires_at, label, last_used_at, "
+        "passkey_id) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        _hash_token(token), account_id, now, now + SESSION_DAYS * 86400, _device_label(), now,
+        passkey_id,
     )
     old = q(
         "SELECT token_hash FROM sessions WHERE account_id = ? ORDER BY created_at DESC",
@@ -1622,20 +1686,26 @@ def _signed_in_account(q):
     token = request.headers.get("X-Account-Token", "").strip()
     if not token or len(token) > 128:
         return None
+    now = time.time()
     rows = q(
-        "SELECT a.id, a.name, a.created_at, a.room_code, a.room_token, a.room_until "
-        "FROM sessions s JOIN accounts a ON a.id = s.account_id "
+        "SELECT a.id, a.name, a.created_at, a.room_code, a.room_token, a.room_until, "
+        "s.token_hash, s.last_used_at FROM sessions s JOIN accounts a ON a.id = s.account_id "
         "WHERE s.token_hash = ? AND s.expires_at >= ?",
-        _hash_token(token), time.time(),
+        _hash_token(token), now,
     )
-    return rows[0] if rows else None
+    if not rows:
+        return None
+    if now - float(rows[0]["last_used_at"] or 0) > SESSION_TOUCH_SECONDS:
+        q("UPDATE sessions SET last_used_at = ? WHERE token_hash = ?", now, rows[0]["token_hash"])
+    return rows[0]
 
 
 def _not_signed_in():
     return jsonify({"error": "Please sign in again."}), 401
 
 
-def _account_out(q, account):
+def _account_out(q, account, current_hash=None):
+    current_hash = current_hash or account.get("token_hash", "")
     games = q(
         "SELECT id, summary, saved_at FROM saved_games WHERE account_id = ? AND expires_at >= ? "
         "ORDER BY saved_at DESC",
@@ -1651,6 +1721,34 @@ def _account_out(q, account):
         ],
         "room": room,
         "saved_game_days": SAVED_GAME_DAYS,
+        "passkeys": [
+            {
+                "id": _public_id("passkey", p["id"]),
+                "label": p["label"] or "A device",
+                "created_at": float(p["created_at"]),
+                "last_used_at": float(p["last_used_at"] or 0) or None,
+            }
+            for p in q(
+                "SELECT id, label, created_at, last_used_at FROM passkeys WHERE account_id = ? "
+                "ORDER BY created_at",
+                account["id"],
+            )
+        ],
+        "sessions": [
+            {
+                "id": _public_id("session", row["token_hash"]),
+                "label": row["label"] or "A device",
+                "created_at": float(row["created_at"]),
+                "last_used_at": float(row["last_used_at"] or 0) or float(row["created_at"]),
+                "this_device": row["token_hash"] == current_hash,
+            }
+            for row in q(
+                "SELECT token_hash, label, created_at, last_used_at FROM sessions "
+                "WHERE account_id = ? AND expires_at >= ? ORDER BY created_at DESC",
+                account["id"], time.time(),
+            )
+        ],
+        "max_passkeys": MAX_PASSKEYS_PER_ACCOUNT,
     }
 
 
@@ -1687,47 +1785,59 @@ def passkey_register_options():
     )
 
 
+def _read_new_passkey(cred, challenge):
+    """Check a new passkey's reply against the challenge. Returns (passkey_id, key, sign_count)."""
+    client_data_raw = b64url_decode(cred.get("clientDataJSON"))
+    attestation = b64url_decode(cred.get("attestationObject"), 8192)
+    _check_client_data(client_data_raw, "webauthn.create", challenge)
+    att, _ = cbor_decode(attestation)
+    auth_data = att.get("authData") if isinstance(att, dict) else None
+    if not isinstance(auth_data, bytes):
+        raise PasskeyError("The passkey reply was malformed.")
+    flags = _check_authenticator_data(auth_data)
+    if not flags & 0x40 or len(auth_data) < 55:  # Must carry the new public key
+        raise PasskeyError("The passkey reply was malformed.")
+    id_len = int.from_bytes(auth_data[53:55], "big")
+    cred_id = auth_data[55:55 + id_len]
+    if not 16 <= id_len <= 1023 or len(cred_id) != id_len:
+        raise PasskeyError("The passkey reply was malformed.")
+    if b64url_encode(cred_id) != cred.get("id"):
+        raise PasskeyError("The passkey reply was malformed.")
+    cose, _ = cbor_decode(auth_data, 55 + id_len)
+    key = parse_cose_key(cose)
+    return b64url_encode(cred_id), key, int.from_bytes(auth_data[33:37], "big")
+
+
+def _save_passkey(q, passkey_id, account_id, key, sign_count, now):
+    q(
+        "INSERT INTO passkeys (id, account_id, public_key, sign_count, created_at, label, last_used_at) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        passkey_id, account_id, _key_to_json(key), sign_count, now, _device_label(), now,
+    )
+
+
 @app.route("/api/account/register", methods=["POST"])
 def passkey_register():
     data = _json_body()
     cred = data.get("credential") if isinstance(data.get("credential"), dict) else {}
     try:
         challenge = str(data.get("challenge", ""))[:64]
-        client_data_raw = b64url_decode(cred.get("clientDataJSON"))
-        attestation = b64url_decode(cred.get("attestationObject"), 8192)
+        b64url_decode(cred.get("clientDataJSON"))  # Refuse a malformed reply before spending the try
+        b64url_decode(cred.get("attestationObject"), 8192)
         pending = _take_challenge(challenge, "register")
         with _account_tx() as q:
-            _check_client_data(client_data_raw, "webauthn.create", challenge)
-            att, _ = cbor_decode(attestation)
-            auth_data = att.get("authData") if isinstance(att, dict) else None
-            if not isinstance(auth_data, bytes):
-                raise PasskeyError("The passkey reply was malformed.")
-            flags = _check_authenticator_data(auth_data)
-            if not flags & 0x40 or len(auth_data) < 55:  # Must carry the new public key
-                raise PasskeyError("The passkey reply was malformed.")
-            id_len = int.from_bytes(auth_data[53:55], "big")
-            cred_id = auth_data[55:55 + id_len]
-            if not 16 <= id_len <= 1023 or len(cred_id) != id_len:
-                raise PasskeyError("The passkey reply was malformed.")
-            if b64url_encode(cred_id) != cred.get("id"):
-                raise PasskeyError("The passkey reply was malformed.")
-            cose, _ = cbor_decode(auth_data, 55 + id_len)
-            key = parse_cose_key(cose)
-            passkey_id = b64url_encode(cred_id)
+            passkey_id, key, sign_count = _read_new_passkey(cred, challenge)
             if q("SELECT 1 AS x FROM passkeys WHERE id = ?", passkey_id):
                 raise PasskeyError("This passkey already has an account. Tap Sign In instead.")
             now = time.time()
             account_id, name = pending["account_id"], pending["name"]
             q("INSERT INTO accounts (id, name, created_at) VALUES (?, ?, ?)", account_id, name, now)
-            q(
-                "INSERT INTO passkeys (id, account_id, public_key, sign_count, created_at) "
-                "VALUES (?, ?, ?, ?, ?)",
-                passkey_id, account_id, _key_to_json(key),
-                int.from_bytes(auth_data[33:37], "big"), now,
-            )
-            token = _start_session(q, account_id)
+            _save_passkey(q, passkey_id, account_id, key, sign_count, now)
+            token = _start_session(q, account_id, passkey_id)
             account = q("SELECT * FROM accounts WHERE id = ?", account_id)[0]
-            return jsonify({"token": token, "account": _account_out(q, account)}), 201
+            return jsonify(
+                {"token": token, "account": _account_out(q, account, _hash_token(token))}
+            ), 201
     except PasskeyError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1744,6 +1854,16 @@ def passkey_login_options():
     return jsonify(
         {"challenge": challenge, "rpId": rp_id, "userVerification": "required", "timeout": 120000}
     )
+
+
+# Stand-in keys checked when a passkey isn't known here, so an unknown passkey takes as
+# long to refuse as a known one with a bad signature (no timing hint either way).
+_DUMMY_ES256 = {"alg": ALG_ES256, "x": _P256_G[0], "y": _P256_G[1]}
+_DUMMY_RS256 = {"alg": ALG_RS256, "n": (1 << 2048) - 159, "e": 65537}
+
+
+def _stand_in_key(signature):
+    return _DUMMY_ES256 if signature[:1] == b"\x30" and len(signature) < 80 else _DUMMY_RS256
 
 
 @app.route("/api/account/login", methods=["POST"])
@@ -1764,22 +1884,26 @@ def passkey_login():
             rows = q(
                 "SELECT account_id, public_key, sign_count FROM passkeys WHERE id = ?", passkey_id
             )
-            if not rows:
-                raise PasskeyError(PASSKEY_REFUSED)
-            row = rows[0]
-            if user_handle and b64url_encode(user_handle) != row["account_id"]:
-                raise PasskeyError(PASSKEY_REFUSED)
+            row = rows[0] if rows else None
+            # Always check a signature, even for an unknown passkey, so both take the same time.
+            key = _key_from_json(row["public_key"]) if row else _stand_in_key(signature)
             message = auth_data + hashlib.sha256(client_data_raw).digest()
-            if not verify_signature(_key_from_json(row["public_key"]), message, signature):
+            good = verify_signature(key, message, signature)
+            if not row or not good:
+                raise PasskeyError(PASSKEY_REFUSED)
+            if user_handle and b64url_encode(user_handle) != row["account_id"]:
                 raise PasskeyError(PASSKEY_REFUSED)
             count, stored = int.from_bytes(auth_data[33:37], "big"), int(row["sign_count"])
             if (count or stored) and count <= stored:
                 # A counter that goes backwards can mean a copied key, so refuse it.
                 raise PasskeyError(PASSKEY_REFUSED)
-            q("UPDATE passkeys SET sign_count = ? WHERE id = ?", count, passkey_id)
-            token = _start_session(q, row["account_id"])
+            q(
+                "UPDATE passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?",
+                count, time.time(), passkey_id,
+            )
+            token = _start_session(q, row["account_id"], passkey_id)
             account = q("SELECT * FROM accounts WHERE id = ?", row["account_id"])[0]
-            return jsonify({"token": token, "account": _account_out(q, account)})
+            return jsonify({"token": token, "account": _account_out(q, account, _hash_token(token))})
     except PasskeyError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1812,6 +1936,145 @@ def account_delete():
             q(f"DELETE FROM {table} WHERE account_id = ?", account["id"])
         q("DELETE FROM accounts WHERE id = ?", account["id"])
     return jsonify({"ok": True})
+
+
+# ---- Getting back in: more passkeys, and the devices signed in ----
+# Lost phone? Sign in with another passkey (a second phone, a computer or a security
+# key added here), remove the lost one, and every device it signed in is signed out.
+
+
+@app.route("/api/account/passkeys/options", methods=["POST"])
+def passkey_add_options():
+    """Start adding another passkey to the signed-in account."""
+    if not _visitor_allowed():
+        return _too_many_tries()
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        have = q("SELECT id FROM passkeys WHERE account_id = ?", account["id"])
+        if len(have) >= MAX_PASSKEYS_PER_ACCOUNT:
+            return jsonify(
+                {"error": f"You have {MAX_PASSKEYS_PER_ACCOUNT} passkeys, the most allowed. Remove one first."}
+            ), 400
+        challenge = _new_challenge(q, "add", account["id"])
+    if not challenge:
+        return jsonify({"error": "Sign-in is busy right now. Try again in a few minutes."}), 503
+    _, rp_id = _relying_party()
+    return jsonify(
+        {
+            "challenge": challenge,
+            "rp": {"name": "21 Questions", "id": rp_id},
+            "user": {"id": account["id"], "name": account["name"], "displayName": account["name"]},
+            "pubKeyCredParams": [
+                {"type": "public-key", "alg": ALG_ES256},
+                {"type": "public-key", "alg": ALG_RS256},
+            ],
+            # The device skips passkeys this account already has.
+            "excludeCredentials": [{"type": "public-key", "id": row["id"]} for row in have],
+            "authenticatorSelection": {
+                "residentKey": "required",
+                "requireResidentKey": True,
+                "userVerification": "required",
+            },
+            "attestation": "none",
+            "timeout": 120000,
+        }
+    )
+
+
+@app.route("/api/account/passkeys", methods=["POST"])
+def passkey_add():
+    data = _json_body()
+    cred = data.get("credential") if isinstance(data.get("credential"), dict) else {}
+    try:
+        challenge = str(data.get("challenge", ""))[:64]
+        b64url_decode(cred.get("clientDataJSON"))
+        b64url_decode(cred.get("attestationObject"), 8192)
+        pending = _take_challenge(challenge, "add")
+        with _account_tx() as q:
+            account = _signed_in_account(q)
+            if not account:
+                return _not_signed_in()
+            if not secrets.compare_digest(str(pending["account_id"]), str(account["id"])):
+                raise PasskeyError("That sign-in attempt expired. Please try again.")
+            passkey_id, key, sign_count = _read_new_passkey(cred, challenge)
+            if q("SELECT 1 AS x FROM passkeys WHERE id = ?", passkey_id):
+                raise PasskeyError("That passkey is already saved. Try another device or a security key.")
+            if len(q("SELECT id FROM passkeys WHERE account_id = ?", account["id"])) >= MAX_PASSKEYS_PER_ACCOUNT:
+                raise PasskeyError(f"You have {MAX_PASSKEYS_PER_ACCOUNT} passkeys, the most allowed. Remove one first.")
+            _save_passkey(q, passkey_id, account["id"], key, sign_count, time.time())
+            return jsonify({"account": _account_out(q, account)}), 201
+    except PasskeyError as exc:
+        return jsonify({"error": str(exc)}), 400
+
+
+def _find_by_public_id(rows, kind, column, public_id):
+    public_id = str(public_id or "")[:40]
+    for row in rows:
+        if secrets.compare_digest(_public_id(kind, row[column]), public_id):
+            return row
+    return None
+
+
+@app.route("/api/account/passkeys/remove", methods=["POST"])
+def passkey_remove():
+    """Remove a passkey and sign out every device it signed in."""
+    data = _json_body()
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        rows = q("SELECT id FROM passkeys WHERE account_id = ?", account["id"])
+        row = _find_by_public_id(rows, "passkey", "id", data.get("id"))
+        if not row:
+            return jsonify({"error": "That passkey isn't on your account any more."}), 404
+        if len(rows) == 1:
+            return jsonify(
+                {"error": "This is your only passkey. Add another one first, or delete your account."}
+            ), 400
+        q("DELETE FROM passkeys WHERE id = ? AND account_id = ?", row["id"], account["id"])
+        q("DELETE FROM sessions WHERE passkey_id = ? AND account_id = ?", row["id"], account["id"])
+        still_in = q("SELECT 1 AS x FROM sessions WHERE token_hash = ?", account["token_hash"])
+        if not still_in:  # This device was signed in with the passkey just removed
+            return jsonify({"ok": True, "signed_out": True})
+        return jsonify({"ok": True, "signed_out": False, "account": _account_out(q, account)})
+
+
+@app.route("/api/account/sessions/revoke", methods=["POST"])
+def session_revoke():
+    """Sign out one device."""
+    data = _json_body()
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        rows = q("SELECT token_hash FROM sessions WHERE account_id = ?", account["id"])
+        row = _find_by_public_id(rows, "session", "token_hash", data.get("id"))
+        if not row:
+            return jsonify({"error": "That device is already signed out."}), 404
+        q("DELETE FROM sessions WHERE token_hash = ?", row["token_hash"])
+        if row["token_hash"] == account["token_hash"]:
+            return jsonify({"ok": True, "signed_out": True})
+        return jsonify({"ok": True, "signed_out": False, "account": _account_out(q, account)})
+
+
+@app.route("/api/account/sessions/revoke-all", methods=["POST"])
+def session_revoke_all():
+    """Sign out every other device, or every device including this one."""
+    keep_this = _json_body().get("keep_this") is not False
+    with _account_tx() as q:
+        account = _signed_in_account(q)
+        if not account:
+            return _not_signed_in()
+        if keep_this:
+            q(
+                "DELETE FROM sessions WHERE account_id = ? AND token_hash != ?",
+                account["id"], account["token_hash"],
+            )
+            return jsonify({"ok": True, "signed_out": False, "account": _account_out(q, account)})
+        q("DELETE FROM sessions WHERE account_id = ?", account["id"])
+    return jsonify({"ok": True, "signed_out": True})
 
 
 @app.route("/api/account/room", methods=["POST"])
@@ -2584,6 +2847,16 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         </div>
         <p class="sub" id="savedGamesNote" style="margin-top:8px;"></p>
         <div id="savedGamesList" class="history-list"></div>
+
+        <h3 style="margin:18px 0 4px;">Getting back in</h3>
+        <p class="sub" id="passkeysNote" style="margin-top:0;"></p>
+        <div id="passkeysList" class="history-list"></div>
+        <button id="addPasskeyBtn" class="btn btn-secondary" style="margin-top:8px;" type="button">Add a Passkey</button>
+        <p class="hint">To add one on a computer or another phone, sign in there first (your browser can use this phone's passkey with a QR code), then tap Add a Passkey there. A security key works too.</p>
+
+        <h3 style="margin:18px 0 4px;">Signed-in devices</h3>
+        <div id="sessionsList" class="history-list"></div>
+        <button id="signOutOthersBtn" class="btn btn-ghost" style="margin-top:8px;" type="button">Sign Out Everywhere Else</button>
         <button id="deleteAccountBtn" class="btn btn-ghost" style="margin-top:12px;" type="button">Delete My Account</button>
       </div>
     </section>
@@ -3393,6 +3666,104 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         return new Date(seconds * 1000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
       }
 
+      function listRow(text, buttonText, ariaLabel, onClick) {
+        const row = document.createElement("div");
+        row.className = "history-item row";
+        row.style.justifyContent = "space-between";
+        const label = document.createElement("div");
+        label.style.fontSize = "0.88rem";
+        label.textContent = text;
+        row.appendChild(label);
+        if (buttonText) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "btn btn-ghost btn-sm";
+          btn.textContent = buttonText;
+          btn.setAttribute("aria-label", ariaLabel);
+          btn.addEventListener("click", onClick);
+          row.appendChild(btn);
+        }
+        return row;
+      }
+
+      function renderRecovery() {
+        const passkeys = account.passkeys || [];
+        $("passkeysNote").textContent = passkeys.length > 1
+          ? `You have ${passkeys.length} passkeys. If you lose a device, sign in with another one and remove the lost one here. That also signs the lost device out.`
+          : "You have one passkey. Add another on a second device or a security key, so you can still get in if you lose this one.";
+        const plist = $("passkeysList");
+        plist.textContent = "";
+        passkeys.forEach((pk) => {
+          const used = pk.last_used_at ? `, last used ${formatDay(pk.last_used_at)}` : "";
+          const text = `Made on ${pk.label}, added ${formatDay(pk.created_at)}${used}`;
+          plist.appendChild(listRow(text, passkeys.length > 1 ? "Remove" : "",
+            `Remove passkey: ${text}`, () => removePasskey(pk.id)));
+        });
+        $("addPasskeyBtn").classList.toggle("hidden", passkeys.length >= (account.max_passkeys || 10));
+        const slist = $("sessionsList");
+        slist.textContent = "";
+        const sessions = account.sessions || [];
+        sessions.forEach((sn) => {
+          const text = `${sn.label}${sn.this_device ? " (this device)" : ""}, last used ${formatDay(sn.last_used_at)}`;
+          slist.appendChild(listRow(text, "Sign Out", `Sign out: ${text}`, () => revokeSession(sn.id)));
+        });
+        $("signOutOthersBtn").classList.toggle("hidden", sessions.length < 2);
+      }
+
+      function afterRecoveryChange(res, message) {
+        if (res.signed_out) {
+          forgetAccount();
+          showToast("Signed out on this device.");
+          return;
+        }
+        account = res.account;
+        renderAccount();
+        showToast(message);
+      }
+
+      async function addPasskey() {
+        const opts = await accountApi("/api/account/passkeys/options", { method: "POST", body: "{}" });
+        const publicKey = Object.assign({}, opts, {
+          challenge: fromB64u(opts.challenge),
+          user: Object.assign({}, opts.user, { id: fromB64u(opts.user.id) }),
+          excludeCredentials: (opts.excludeCredentials || []).map((c) => ({ type: c.type, id: fromB64u(c.id) })),
+        });
+        const cred = await navigator.credentials.create({ publicKey });
+        const res = await accountApi("/api/account/passkeys", {
+          method: "POST",
+          body: JSON.stringify({
+            challenge: opts.challenge,
+            credential: {
+              id: toB64u(cred.rawId),
+              clientDataJSON: toB64u(cred.response.clientDataJSON),
+              attestationObject: toB64u(cred.response.attestationObject),
+            },
+          }),
+        });
+        account = res.account;
+        renderAccount();
+        showToast("Passkey added. You can now sign in with either one.");
+      }
+
+      async function removePasskey(id) {
+        if (!window.confirm("Remove this passkey? Any device it signed in will be signed out. Also delete it in that device's password settings if you still have it.")) return;
+        try {
+          const res = await accountApi("/api/account/passkeys/remove", { method: "POST", body: JSON.stringify({ id }) });
+          afterRecoveryChange(res, "Passkey removed.");
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
+      async function revokeSession(id) {
+        try {
+          const res = await accountApi("/api/account/sessions/revoke", { method: "POST", body: JSON.stringify({ id }) });
+          afterRecoveryChange(res, "That device is signed out.");
+        } catch (err) {
+          showError(err.message);
+        }
+      }
+
       function renderAccount() {
         const onHome = !$("homeView").classList.contains("hidden");
         $("accountView").classList.toggle("hidden", !passkeysSupported || !onHome);
@@ -3406,6 +3777,7 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         $("savedGamesNote").textContent = account.games.length
           ? `Your finished rounds, each kept for ${days} days.`
           : `Finished rounds save here by themselves and are kept for ${days} days.`;
+        renderRecovery();
         const list = $("savedGamesList");
         list.textContent = "";
         account.games.forEach((game) => {
@@ -3539,6 +3911,23 @@ PAGE_SOURCE = r"""<!DOCTYPE html>
         await accountApi("/api/account/logout", { method: "POST", body: "{}" }).catch(() => {});
         forgetAccount();
         showToast("Signed out on this device.");
+      });
+      $("addPasskeyBtn").addEventListener("click", async () => {
+        showError("");
+        try { await addPasskey(); } catch (err) {
+          showError(err && err.name === "InvalidStateError"
+            ? "This device already has a passkey on your account. Try another device or a security key."
+            : passkeyErrorMessage(err));
+        }
+      });
+      $("signOutOthersBtn").addEventListener("click", async () => {
+        if (!window.confirm("Sign out every other device? You'll stay signed in here.")) return;
+        try {
+          const res = await accountApi("/api/account/sessions/revoke-all", { method: "POST", body: JSON.stringify({ keep_this: true }) });
+          afterRecoveryChange(res, "Every other device is signed out.");
+        } catch (err) {
+          showError(err.message);
+        }
       });
       $("deleteAccountBtn").addEventListener("click", async () => {
         if (!window.confirm("Delete your account and every saved round? This can't be undone.")) return;
