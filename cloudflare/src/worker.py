@@ -12,7 +12,6 @@ from contextlib import contextmanager
 from urllib.parse import urlsplit
 
 import app as game
-from js import JSON
 from workers import DurableObject, Response, WorkerEntrypoint, wsgi
 
 ROOM_KEY = "room"
@@ -104,8 +103,11 @@ class Accounts(DurableObject):
     """All passkey accounts, in this object's private SQLite database."""
 
     def _query(self, sql, *params):
-        rows = self.ctx.storage.sql.exec(sql, *params).toArray()
-        return json.loads(JSON.stringify(rows))
+        rows = []
+        for row in self.ctx.storage.sql.exec(sql, *params):
+            # Each row is only valid until the next one is read, so copy it right away.
+            rows.append(row.to_py() if hasattr(row, "to_py") else dict(row))
+        return rows
 
     def _ensure_schema(self):
         if not getattr(self, "schema_ready", False):
