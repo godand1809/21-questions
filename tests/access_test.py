@@ -36,6 +36,11 @@ ROUTES = [
 ]
 
 
+def db_bytes():
+    with open(os.environ["Q21_DB_PATH"], "rb") as f:
+        return f.read()
+
+
 def client():
     return A.app.test_client()
 
@@ -205,8 +210,7 @@ class Deletion(unittest.TestCase):
             for table in ("accounts", "passkeys", "saved_games", "sessions"):
                 column = "id" if table == "accounts" else "account_id"
                 self.assertEqual(q(f"SELECT COUNT(*) AS n FROM {table} WHERE {column} = ?", "acct1")[0]["n"], 0, table)
-        raw = open(os.environ["Q21_DB_PATH"], "rb").read()
-        self.assertNotIn(b'"secret":"kept"', raw, "deleted text is still in the database file")
+        self.assertNotIn(b'"secret":"kept"', db_bytes(), "deleted text is still in the database file")
 
     def test_expired_room_is_erased_from_the_file(self):
         code, t1, t2 = new_room()
@@ -216,7 +220,7 @@ class Deletion(unittest.TestCase):
         A.default_store.last_prune = 0  # The next write sweeps
         c.post("/api/rooms", json={"name": "next"})
         self.assertIsNone(A.default_store.conn.execute("SELECT 1 FROM rooms WHERE code = ?", (code,)).fetchone())
-        self.assertNotIn(b"erase-me-please", open(os.environ["Q21_DB_PATH"], "rb").read())
+        self.assertNotIn(b"erase-me-please", db_bytes())
 
     def test_answers_never_reach_the_logs(self):
         stream = io.StringIO()
